@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // apple-lint: static checks for Swift and SwiftUI code that stalls the main thread, wakes the CPU for nothing, traps
-// under Swift 6, or dismisses the keyboard in its own way. No dependencies: Node 24 runs this one file.
+// under Swift 6, dismisses the keyboard in its own way or breaks an iOS convention. No dependencies: Node 24 runs this
+// one file.
 //
 // Each repo has an .apple-lint.json (README.md lists its keys). `apple-lint --list-rules` prints the rules.
 // A justified exception is a comment on the line, or in the two comment lines above it:
@@ -11,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 /** Set to the release tag when the pack is published. */
-export const VERSION = "v1.0.0";
+export const VERSION = "v1.1.0";
 export const CONFIG_FILE = ".apple-lint.json";
 export const BASELINE_FILE = "apple-lint-baseline.json";
 const MIN_REASON = 5;
@@ -40,8 +41,31 @@ export const RULES = {
     "a keyboard toolbar or input accessory that floats over the content",
   "system-callback-isolation":
     "a main-actor closure or delegate method that the system calls off the main thread",
+  "no-navigation-reset-on-appear":
+    "a navigation path emptied when a screen appears or leaves, or when the tab changes",
+  "no-screen-identity-reset":
+    "a screen given a new UUID() as its id, which throws away its stack, scroll position and drafts",
+  "tab-without-own-navigation-state":
+    "a tab whose navigation stack is shared, has no path, or goes away with the tab",
+  "refreshable-without-await": "a pull to refresh that ends before its work does",
+  "no-hidden-back-button": "a hidden Back button or a disabled back swipe",
+  "keyboard-traps-content": "a keyboard that a scroll cannot dismiss, or that covers the content",
+  "no-fixed-text-size": "text that does not follow Dynamic Type, or stops before its largest sizes",
+  "no-single-appearance-color": "a colour or scheme that is right only in light mode",
   "invalid-opt-out": "an apple-lint comment without a known rule and a reason",
 };
+
+/** The iOS conventions (IOS_CONVENTIONS.md). They warn unless a repo's ruleOverrides set `severity: "error"`. */
+export const WARN_BY_DEFAULT = new Set([
+  "no-navigation-reset-on-appear",
+  "no-screen-identity-reset",
+  "tab-without-own-navigation-state",
+  "refreshable-without-await",
+  "no-hidden-back-button",
+  "keyboard-traps-content",
+  "no-fixed-text-size",
+  "no-single-appearance-color",
+]);
 
 /** @typedef {{ rule: string, line: number, message: string }} Finding */
 /**
@@ -648,6 +672,7 @@ function findAll(code, lineAt, config, { path, types }) {
 
   findSearchBindings(code, config, report);
   if (config.keyboardDismissHelper) findKeyboardDismissal(code, config, path, report);
+  findConventionBreaks(phoneCode(code), report);
   return findings;
 }
 
@@ -788,6 +813,253 @@ function findKeyboardDismissal(code, config, path, report) {
     report("missing-keyboard-dismissal", match.index, `${name} can hold text input: ${use} on it`);
   }
 }
+
+// The iOS conventions: what people expect of every iPhone app. IOS_CONVENTIONS.md has the guideline behind each rule.
+
+/** Blanks what `#if` keeps out of an iPhone build. A condition this does not know stays, on both sides. */
+export function phoneCode(code) {
+  /** @type {{ keeps: boolean, done: boolean }[]} `done`: an earlier branch of this #if is the iPhone's */
+  const open = [];
+  return code
+    .split("\n")
+    .map((line) => {
+      const directive = /^\s*#(if|elseif|else|endif)\b(.*)$/.exec(line);
+      if (!directive) return open.every(({ keeps }) => keeps) ? line : " ".repeat(line.length);
+      const [, kind, condition] = directive;
+      if (kind === "endif") open.pop();
+      else {
+        const branch = kind === "if" ? { keeps: true, done: false } : open.pop();
+        if (!branch) return line;
+        const phone = kind === "else" ? true : isPhone(condition);
+        open.push({ keeps: !branch.done && phone !== false, done: branch.done || phone === true });
+      }
+      return " ".repeat(line.length);
+    })
+    .join("\n");
+}
+
+/** Whether an `#if` condition holds on an iPhone: true, false, or undefined when the text does not say. */
+function isPhone(condition) {
+  if (condition.includes("||")) return undefined;
+  const parts = condition.split("&&").map((part) => {
+    const os = /^\s*(!?)\s*(?:os\((\w+)\)|canImport\((AppKit|Cocoa|UIKit)\))\s*$/.exec(part);
+    if (!os) return undefined;
+    return (os[2] === "iOS" || os[3] === "UIKit") !== (os[1] === "!");
+  });
+  if (parts.includes(false)) return false;
+  return parts.includes(undefined) ? undefined : true;
+}
+
+/** Each "{" of `code` with the callee and statement that own it, and the braces around it, outermost first. */
+function braceTree(code) {
+  const blocks = [];
+  const stack = [];
+  walkScopes(code, { inViewDir: false, types: new Map() }, ({ at, callee, statement }) => {
+    while (stack.length > 0 && stack.at(-1).end < at) stack.pop();
+    const block = { at, end: closing(code, at), callee, statement, parents: [...stack] };
+    if (block.end < 0) block.end = code.length;
+    blocks.push(block);
+    stack.push(block);
+  });
+  return blocks;
+}
+
+const SCREEN_EVENT = /\.(?:onAppear|onDisappear|task)$/;
+const TAB_EVENT = /\.onChange$/;
+const TAB_STATE =
+  /\bof\s*:\s*[\w.$]*(?:selectedTab|currentTab|activeTab|tabSelection|scenePhase)\b/i;
+const TAB_SWITCH =
+  /\b(?:switch|if)\s+(?:self\.)?[\w.]*(?:selectedTab|currentTab|activeTab|tabSelection)\b/i;
+
+/** What breaks an iOS convention in source. `code` is what an iPhone build compiles. */
+function findConventionBreaks(code, report) {
+  const blocks = /\b(?:NavigationStack|TabView|refreshable\w*|NavigationPath|UUID)\b/.test(code)
+    ? braceTree(code)
+    : [];
+  const around = (offset) => blocks.filter(({ at, end }) => at < offset && offset < end);
+  findNavigationResets(code, around, report);
+  findIdentityResets(code, around, report);
+  findTabStacks(code, blocks, around, report);
+  findEarlyRefreshEnds(code, blocks, report);
+  // A widget's canvas has one size, so a cap on its text is the only way to fit it.
+  const isWidget = /\bimport\s+(?:WidgetKit|ActivityKit)\b/.test(code);
+  for (const { rule, pattern, message } of CONVENTION_PATTERNS) {
+    if (isWidget && rule === "no-fixed-text-size") continue;
+    for (const match of code.matchAll(pattern)) report(rule, match.index, message);
+  }
+}
+
+/** A path emptied by a screen coming or going: the person is put back at the root they did not ask for. */
+function findNavigationResets(code, around, report) {
+  const names = new Set();
+  for (const [, bound] of code.matchAll(/\bNavigationStack\s*\(\s*path\s*:\s*\$?([\w.$]+)/g))
+    names.add(bound.split(".").at(-1));
+  for (const [, name] of code.matchAll(/\bvar\s+(\w+)\s*(?::\s*|=\s*)NavigationPath\b/g))
+    names.add(name);
+  if (names.size === 0) return;
+  const path = `(?<![\\w$])(${[...names].join("|")})`;
+  const reset = new RegExp(
+    `${path}\\s*(?:=\\s*(?:NavigationPath\\s*\\(\\s*\\)|\\[\\s*\\]|\\.init\\s*\\(\\s*\\))(?!\\s*[.+])|` +
+      `\\.\\s*removeAll\\s*\\(|\\.\\s*removeLast\\s*\\(\\s*(?:self\\.)?\\1\\.count\\s*\\))`,
+    "g",
+  );
+  for (const match of code.matchAll(reset)) {
+    if (/\b(?:var|let)\s+$/.test(code.slice(Math.max(0, match.index - 8), match.index))) continue;
+    const event = around(match.index).find(
+      ({ callee, statement }) =>
+        SCREEN_EVENT.test(callee) ||
+        (TAB_EVENT.test(callee) &&
+          TAB_STATE.test(statement.slice(statement.lastIndexOf(".onChange")))),
+    );
+    if (event)
+      report(
+        "no-navigation-reset-on-appear",
+        match.index,
+        `empties ${match[1]} in ${event.callee.split(".").at(-1)}: a tab switch or a return to the app loses the place. Empty it on a tap on the selected tab`,
+      );
+  }
+}
+
+/** `.id(token)` with a token that code, not a button, sets to a new UUID(): SwiftUI then builds the screen again. */
+function findIdentityResets(code, around, report) {
+  for (const match of code.matchAll(/\.\s*id\s*\(\s*(?:self\.)?(\w+)\s*\)/g)) {
+    const [, token] = match;
+    if (!new RegExp(`@State\\b[^\\n=]*\\bvar\\s+${token}\\b`).test(code)) continue;
+    const sets = [
+      ...code.matchAll(
+        new RegExp(`(?<!\\bvar\\s+)(?<![\\w.])(?:self\\.)?${token}\\s*=\\s*UUID\\s*\\(`, "g"),
+      ),
+    ];
+    const asked = ({ index }) =>
+      around(index).some(({ callee }) => /^(?:Button|.*\.onTapGesture)$/.test(callee));
+    if (sets.some((set) => !asked(set)))
+      report(
+        "no-screen-identity-reset",
+        match.index,
+        `a new ${token} builds this view again and loses its navigation stack, scroll position and drafts: change its state instead`,
+      );
+  }
+}
+
+/** Each tab has a stack of its own, and a path for it that outlasts the tab's screen. */
+function findTabStacks(code, blocks, around, report) {
+  const rule = "tab-without-own-navigation-state";
+  const paged = (tabs) => /\.page\b|PageTabViewStyle\b/.test(chainedModifiers(code, tabs.end + 1));
+  const tabViews = blocks.filter((block) => block.callee === "TabView" && !paged(block));
+  for (const tabs of tabViews) {
+    if (tabs.parents.some(({ callee }) => callee === "NavigationStack"))
+      report(
+        rule,
+        tabs.at,
+        "a TabView inside a NavigationStack: every tab shares one stack. Give each tab its own",
+      );
+  }
+  const used = new Map();
+  for (const match of code.matchAll(/(?<![\w.])NavigationStack\s*([({])/g)) {
+    const outer = around(match.index);
+    const tabs = outer.find((block) => tabViews.includes(block));
+    if (!tabs) {
+      if (outer.some(({ statement }) => TAB_SWITCH.test(statement)))
+        report(
+          rule,
+          match.index,
+          "a stack built for the selected tab goes away with it: keep every tab's stack alive, in a TabView",
+        );
+      continue;
+    }
+    // A sheet's stack is the sheet's own.
+    if (outer.some(({ callee }) => /\.(?:sheet|fullScreenCover|popover)$/.test(callee))) continue;
+    const path = /^\(\s*path\s*:\s*([^,)]+)/
+      .exec(code.slice(match.index + match[0].length - 1))?.[1]
+      .trim();
+    if (!path) {
+      report(
+        rule,
+        match.index,
+        "a tab's stack without `path:`: the app cannot put its screens back when the tab is rebuilt (under More, after a relaunch). Keep a path for each tab",
+      );
+      continue;
+    }
+    const seen = used.get(tabs) ?? used.set(tabs, new Set()).get(tabs);
+    if (seen.has(path))
+      report(rule, match.index, `two tabs share the path ${path}: give each its own`);
+    seen.add(path);
+  }
+}
+
+/** The spinner stays until the action returns: one that awaits nothing ends it at once. */
+function findEarlyRefreshEnds(code, blocks, report) {
+  for (const block of blocks) {
+    if (!/\.refreshable\w*$/.test(block.callee)) continue;
+    let body = code.slice(block.at + 1, block.end);
+    // What an unstructured task awaits, the refresh does not.
+    for (const { at, end, callee, parents } of blocks) {
+      if (!parents.includes(block) || !/(?:^|\.)Task(?:\.detached)?$/.test(callee)) continue;
+      body = `${body.slice(0, at - block.at - 1)}${" ".repeat(end - at + 1)}${body.slice(end - block.at)}`;
+    }
+    if (!/\bawait\b/.test(body))
+      report(
+        "refreshable-without-await",
+        block.at,
+        "the refresh awaits nothing, so its spinner leaves before the new content: await the load",
+      );
+  }
+}
+
+const BELOW_LARGEST = "(?:xSmall|small|medium|large|xLarge|xxLarge|xxxLarge|accessibility[1-4])";
+
+/** @type {{ rule: string, pattern: RegExp, message: string }[]} */
+const CONVENTION_PATTERNS = [
+  {
+    rule: "no-hidden-back-button",
+    pattern: /\.\s*navigationBarBackButtonHidden\s*\((?!\s*false\s*\))/g,
+    message: "hiding Back also turns the back swipe off: keep the system's button",
+  },
+  {
+    rule: "no-hidden-back-button",
+    pattern:
+      /\bhidesBackButton\s*=\s*true\b|\bsetHidesBackButton\s*\(\s*true\b|\binteractivePopGestureRecognizer\s*\??\s*\.\s*isEnabled\s*=\s*false\b/g,
+    message: "people swipe from the edge to go back on every pushed screen: keep it on",
+  },
+  {
+    rule: "keyboard-traps-content",
+    pattern: /\.\s*scrollDismissesKeyboard\s*\(\s*(?:ScrollDismissesKeyboardMode)?\.never\b/g,
+    message: "a scroll no longer puts the keyboard away: use .interactively or .immediately",
+  },
+  {
+    rule: "keyboard-traps-content",
+    pattern: /\.\s*(?:ignoresSafeArea|edgesIgnoringSafeArea)\s*\(\s*\.keyboard\b/g,
+    message:
+      "the keyboard covers what ignores its safe area: the focused field has to stay in sight",
+  },
+  {
+    rule: "no-fixed-text-size",
+    pattern:
+      /\.\s*system\s*\(\s*size\s*:\s*\d[\d.]*|\.\s*custom\s*\([^()]*\bfixedSize\s*:|(?<!\bscaledFont\s*\(\s*for\s*:\s*)\bUIFont\s*\.\s*(?:systemFont|boldSystemFont|italicSystemFont|monospacedSystemFont)\s*\(\s*ofSize\s*:\s*\d/g,
+    message:
+      "a fixed size ignores Dynamic Type: use a text style, or scale the size with @ScaledMetric",
+  },
+  {
+    rule: "no-fixed-text-size",
+    pattern: new RegExp(
+      `\\.\\s*dynamicTypeSize\\s*\\(\\s*(?:[\\w.]*\\s*\\.\\.\\.\\s*(?:DynamicTypeSize)?\\.${BELOW_LARGEST}|(?:DynamicTypeSize)?\\.${BELOW_LARGEST})\\s*\\)`,
+      "g",
+    ),
+    message: "stops the text before the largest Dynamic Type size: let the layout stack instead",
+  },
+  {
+    rule: "no-single-appearance-color",
+    pattern:
+      /\.\s*background\s*\(\s*(?:Color)?\.(?:white|black)\b(?!\s*\.\s*opacity)|\.\s*(?:foregroundStyle|foregroundColor)\s*\(\s*(?:Color)?\.black\s*\)|\b(?:backgroundColor\s*=\s*(?:UIColor)?\.(?:white|black)|textColor\s*=\s*(?:UIColor)?\.black)\b/g,
+    message: "the same in dark mode, where it can be unreadable: use a semantic or asset colour",
+  },
+  {
+    rule: "no-single-appearance-color",
+    pattern:
+      /\.\s*preferredColorScheme\s*\(\s*(?:ColorScheme)?\.(?:light|dark)\b|\boverrideUserInterfaceStyle\s*=\s*\.(?:light|dark)\b/g,
+    message: "people choose light or dark for the whole phone: follow it",
+  },
+];
 
 /** The modifiers chained after an expression that ends at `from`. */
 function chainedModifiers(code, from) {
@@ -1061,7 +1333,8 @@ export function checkRepo(root, config) {
       const override = config.ruleOverrides[finding.rule];
       if (override?.disabled || override?.exclude?.some((glob) => matchesGlob(path, glob)))
         continue;
-      (override?.severity === "warn" ? warnings : errors).push({ path, ...finding });
+      const severity = override?.severity ?? (WARN_BY_DEFAULT.has(finding.rule) ? "warn" : "error");
+      (severity === "warn" ? warnings : errors).push({ path, ...finding });
     }
   }
   return { files: files.length, errors, warnings };

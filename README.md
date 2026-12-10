@@ -1,7 +1,7 @@
 # apple-lint
 
 Static checks for Swift and SwiftUI code: main-thread stalls, idle wake-ups, Swift 6 isolation traps, keyboard
-dismissal, and tests that cannot retry. This repo is a published copy. Each `vX.Y.Z` tag is one release and never moves.
+dismissal, broken iOS conventions, and tests that cannot retry. This repo is a published copy. Each `vX.Y.Z` tag is one release and never moves.
 
 ## What is here
 
@@ -12,6 +12,7 @@ dismissal, and tests that cannot retry. This repo is a published copy. Each `vX.
 | `swiftlint/common.yml`             | SwiftLint rules for UI tests and unit tests                                                                      |
 | `swiftlint/common-networking.yml`  | The same rules, with [DurableNetworking](https://github.com/jai/durable-networking)'s                            |
 | `.github/workflows/apple-lint.yml` | A reusable workflow that runs your launcher on Linux                                                             |
+| `IOS_CONVENTIONS.md`               | What people expect of every iPhone app: the checklist, its sources and its rules                                 |
 | `SHA256SUMS`                       | The SHA-256 of the linter in this release                                                                        |
 
 ## Rules
@@ -31,6 +32,20 @@ dismissal, and tests that cannot retry. This repo is a published copy. Each `vX.
 | `missing-keyboard-dismissal`      | A scrollable container that can hold text input without that helper (opt in)                   |
 | `no-floating-keyboard-toolbar`    | Keyboard toolbars and input accessory views                                                    |
 | `system-callback-isolation`       | A main-actor closure or delegate method that the system calls off the main thread              |
+
+These warn and do not fail, unless `ruleOverrides` sets `"severity": "error"`. [IOS_CONVENTIONS.md](IOS_CONVENTIONS.md)
+has the reason for each:
+
+| Rule                               | Flags                                                                         |
+| ---------------------------------- | ----------------------------------------------------------------------------- |
+| `no-navigation-reset-on-appear`    | A navigation path emptied when a screen appears or leaves, or on a tab change |
+| `no-screen-identity-reset`         | `.id(token)` on a view whose token code sets to a new `UUID()`                |
+| `tab-without-own-navigation-state` | A tab whose stack is shared, has no path, or goes away with the tab           |
+| `refreshable-without-await`        | A pull to refresh whose action awaits nothing                                 |
+| `no-hidden-back-button`            | A hidden Back button or a disabled back swipe                                 |
+| `keyboard-traps-content`           | `.scrollDismissesKeyboard(.never)` and `.ignoresSafeArea(.keyboard)`          |
+| `no-fixed-text-size`               | Fixed font sizes, and Dynamic Type stopped before its largest size            |
+| `no-single-appearance-color`       | White backgrounds, black text and a forced light or dark scheme               |
 
 The linter reads source text, not types. It sees a blocking call written in a main-actor scope. It does not see one
 behind a function call, or slow code that is only an algorithm: cover those with counting tests.
@@ -71,7 +86,7 @@ The linter fails when these places name different versions.
 | `keyboardDismissHelperFiles` | The files that implement it                                                                                                |
 | `keyboardInputContainers`    | Turns on `missing-keyboard-dismissal`. Your own scrollable containers beside `List`, `Form` and `ScrollView`; may be empty |
 | `keyboardInputViews`         | Your own views that take text input                                                                                        |
-| `ruleOverrides`              | By rule: `disabled`, `exclude` (paths) or `severity: "warn"`, each with a `reason`                                         |
+| `ruleOverrides`              | By rule: `disabled`, `exclude` (paths) or `severity` (`"warn"` or `"error"`), each with a `reason`                         |
 
 ## Exceptions
 
