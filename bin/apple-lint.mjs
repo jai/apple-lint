@@ -1,0 +1,1219 @@
+#!/usr/bin/env node
+// apple-lint: static checks for Swift and SwiftUI code that stalls the main thread, wakes the CPU for nothing, traps
+// under Swift 6, or dismisses the keyboard in its own way. No dependencies: Node 24 runs this one file.
+//
+// Each repo has an .apple-lint.json (README.md lists its keys). `apple-lint --list-rules` prints the rules.
+// A justified exception is a comment on the line, or in the two comment lines above it:
+//   // apple-lint: allow <rule>: <reason>
+import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+/** Set to the release tag when the pack is published. */
+export const VERSION = "v1.0.0";
+export const CONFIG_FILE = ".apple-lint.json";
+export const BASELINE_FILE = "apple-lint-baseline.json";
+const MIN_REASON = 5;
+
+/** Every rule and what it protects. */
+export const RULES = {
+  "no-main-thread-sqlite": "SQLite's C API in a View or @MainActor scope",
+  "no-main-thread-sync-io":
+    "synchronous disk, process or network I/O in a View or @MainActor scope",
+  "no-main-thread-heavy-call":
+    "a call the repo lists as too slow for the main actor (heavyCalls), such as an index build",
+  "no-blocking-wait": "a wait that blocks its OS thread, anywhere in app or package source",
+  "no-raw-searchable-model-binding":
+    ".searchable(text:) bound to something other than local @State or a debounced query",
+  "no-live-relative-timer-text":
+    "Text that redraws every second outside WidgetKit and Live Activities",
+  "no-raw-timeline-view":
+    "TimelineView on a schedule that keeps ticking while the view is covered or away",
+  "no-view-timer": "Timer.publish or Timer.scheduledTimer in a SwiftUI view",
+  "no-per-frame-keyboard-observer":
+    "a keyboard frame-change observer in a view: it fires on every frame of a drag",
+  "raw-keyboard-dismissal": "keyboard dismissal that does not go through the repo's shared helper",
+  "missing-keyboard-dismissal":
+    "a scrollable container that can hold text input without the shared dismissal helper",
+  "no-floating-keyboard-toolbar":
+    "a keyboard toolbar or input accessory that floats over the content",
+  "system-callback-isolation":
+    "a main-actor closure or delegate method that the system calls off the main thread",
+  "invalid-opt-out": "an apple-lint comment without a known rule and a reason",
+};
+
+/** @typedef {{ rule: string, line: number, message: string }} Finding */
+/**
+ * @typedef {object} Scope
+ * @property {boolean} main runs on the main actor
+ * @property {boolean} isolated `main` comes from the code, not from a viewDirs guess
+ * @property {boolean} view inside a SwiftUI view
+ * @property {boolean} uiLayer inside any view, SwiftUI or platform
+ * @property {boolean} noteDelegate a main-actor type that is the notification-centre delegate
+ * @property {boolean} fits inside ViewThatFits
+ */
+
+// ---- Source text ----------------------------------------------------------------------------------------------------
+
+/**
+ * Blanks comments and the text of string literals, character for character, so offsets and lines stay the same.
+ * String interpolations are code, so they stay.
+ * @param {string} source
+ * @returns {string}
+ */
+export function blankCommentsAndStrings(source) {
+  const out = source.split("");
+  const blank = (from, to) => {
+    for (let k = from; k < Math.min(to, out.length); k += 1) if (out[k] !== "\n") out[k] = " ";
+  };
+  /** @type {{ quotes: number, hashes: number, parens: number }[]} strings whose interpolation is open */
+  const open = [];
+  let i = 0;
+
+  /** Reads string text from `i` until the string closes or an interpolation opens. */
+  const readString = (string) => {
+    const start = i;
+    const hashes = "#".repeat(string.hashes);
+    const close = '"'.repeat(string.quotes) + hashes;
+    while (i < source.length) {
+      if (source.startsWith(`\\${hashes}`, i)) {
+        const escaped = i + 1 + string.hashes;
+        if (source[escaped] === "(") {
+          blank(start, i);
+          i = escaped + 1;
+          open.push({ ...string, parens: 0 });
+          return;
+        }
+        i = escaped + 1;
+      } else if (source.startsWith(close, i)) {
+        blank(start, i);
+        i += close.length;
+        return;
+      } else if (string.quotes === 1 && source[i] === "\n") {
+        blank(start, i);
+        return;
+      } else {
+        i += 1;
+      }
+    }
+    blank(start, i);
+  };
+
+  while (i < source.length) {
+    if (source.startsWith("//", i)) {
+      const end = source.indexOf("\n", i);
+      const stop = end < 0 ? source.length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (source.startsWith("/*", i)) {
+      const start = i;
+      let depth = 0;
+      do {
+        if (source.startsWith("/*", i)) {
+          depth += 1;
+          i += 2;
+        } else if (source.startsWith("*/", i)) {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } while (depth > 0 && i < source.length);
+      blank(start, i);
+      continue;
+    }
+    const literal = /^(#*)("""|")/.exec(source.slice(i, i + 16));
+    if (literal) {
+      i += literal[0].length;
+      readString({ quotes: literal[2].length, hashes: literal[1].length, parens: 0 });
+      continue;
+    }
+    const inner = open.at(-1);
+    if (inner && source[i] === "(") inner.parens += 1;
+    if (inner && source[i] === ")") {
+      if (inner.parens === 0) {
+        open.pop();
+        i += 1;
+        readString(inner);
+        continue;
+      }
+      inner.parens -= 1;
+    }
+    i += 1;
+  }
+  return out.join("");
+}
+
+/** @param {string} text @returns {(offset: number) => number} 1-based line of an offset */
+function lineFinder(text) {
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  return (offset) => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (starts[mid] <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return low + 1;
+  };
+}
+
+const CLOSERS = { "(": ")", "{": "}", "[": "]" };
+
+/** @returns {number} the offset of the bracket that closes the one at `open`, or -1 */
+function closing(text, open) {
+  const opener = text[open];
+  const closer = CLOSERS[opener];
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === opener) depth += 1;
+    else if (text[i] === closer && (depth -= 1) === 0) return i;
+  }
+  return -1;
+}
+
+/** @returns {number} the offset of the bracket that opens the one at `close`, or -1 */
+function opening(text, close) {
+  const closer = text[close];
+  const opener = closer === ")" ? "(" : closer === "]" ? "[" : "{";
+  let depth = 0;
+  for (let i = close; i >= 0; i -= 1) {
+    if (text[i] === closer) depth += 1;
+    else if (text[i] === opener && (depth -= 1) === 0) return i;
+  }
+  return -1;
+}
+
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const skipSpace = (text, at) => {
+  let i = at;
+  while (i < text.length && /\s/.test(text[i])) i += 1;
+  return i;
+};
+
+/** The arguments of the call whose "(" is at `open`, with the text inside nested brackets blanked. */
+function topLevelArguments(text, open) {
+  const close = closing(text, open);
+  let depth = 0;
+  let out = "";
+  for (const ch of text.slice(open + 1, close < 0 ? text.length : close)) {
+    if ("([{".includes(ch)) depth += 1;
+    out += depth === 0 ? ch : " ";
+    if (")]}".includes(ch)) depth -= 1;
+  }
+  return out;
+}
+
+// ---- Scopes ---------------------------------------------------------------------------------------------------------
+
+const MODIFIER =
+  "(?:@[\\w.]+(?:\\([^)]*\\))?|(?:public|private|fileprivate|internal|open|package|final|indirect|static|class|override|" +
+  "mutating|nonmutating|convenience|required|nonisolated|isolated|lazy|weak|unowned|optional|dynamic|prefix|postfix|" +
+  "infix|distributed|consuming|borrowing|sending)(?:\\(\\w+\\))?)";
+const TYPE_DECLARATION = new RegExp(
+  `^((?:${MODIFIER}\\s+)*)(struct|class|enum|actor|extension|protocol)\\s+(?!func\\b|var\\b|let\\b|subscript\\b)([\\w.]+)([\\s\\S]*)$`,
+);
+const MEMBER_DECLARATION = new RegExp(
+  `^((?:${MODIFIER}\\s+)*)(func|init|deinit|subscript|var|let)\\b([\\s\\S]*)$`,
+);
+const ATTRIBUTES_ONLY = new RegExp(`^(?:${MODIFIER}\\s*)+$`);
+const SWIFTUI_TYPE =
+  /\b(?:View|ViewModifier|App|Scene|ToolbarContent|\w*ViewRepresentable|\w*ViewControllerRepresentable)\b/;
+const PLATFORM_TYPE =
+  /\b(?:UI|NS)\w*(?:View|ViewController|Control|Button|Label|Window|Cell|TextField|WindowController|ApplicationDelegate|SceneDelegate)\b/;
+
+/**
+ * The last statement in `text`: where the statement that owns the next "{" begins. A newline ends a statement unless
+ * a bracket is open, the line before asks for more, or the line after carries on.
+ */
+function lastStatement(text) {
+  const lines = text.replace(/^[ \t]*#(?:if|else|elseif|endif)\b.*$/gm, "").split("\n");
+  let statement = "";
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (statement) {
+      let depth = 0;
+      for (const ch of statement) depth += "([".includes(ch) ? 1 : ")]".includes(ch) ? -1 : 0;
+      const carriesOn =
+        depth < 0 ||
+        /^(?:[.,:)\]]|->|where\b|async\b|throws\b|rethrows\b|\?|&&|\|\|)/.test(statement) ||
+        /(?:[,([:=&|?<]|->|\btry|\bawait|\breturn|\bin)$/.test(line) ||
+        ATTRIBUTES_ONLY.test(line);
+      if (!carriesOn) break;
+    }
+    statement = statement ? `${line}\n${statement}` : line;
+  }
+  return statement;
+}
+
+/** The callee that takes the closure opened after `statement`, without arguments: `DispatchQueue.main.async`. */
+function calleeOf(statement) {
+  // Inside an open "(", the closure is an argument of that call; otherwise it trails the last call.
+  let end = statement.length;
+  let depth = 0;
+  for (let i = statement.length - 1; i >= 0; i -= 1) {
+    if (")]".includes(statement[i])) depth += 1;
+    else if ("([".includes(statement[i]) && (depth -= 1) < 0) {
+      end = i;
+      break;
+    }
+  }
+  let name = "";
+  for (let i = end - 1; i >= 0;) {
+    const ch = statement[i];
+    if (/[\w.?!]/.test(ch)) {
+      name = ch + name;
+      i -= 1;
+    } else if (ch === ")" || ch === "]") {
+      i = opening(statement, i) - 1;
+    } else if (/\s/.test(ch) && (name === "" || name.startsWith("."))) {
+      i -= 1;
+    } else {
+      break;
+    }
+  }
+  return name.replace(/[?!]/g, "");
+}
+
+/** The attributes of a closure signature (`{ @MainActor [weak self] value in`), or "" when the brace has none. */
+function closureAttributes(body) {
+  return /^\s*((?:@\w+\s+|\[[^\]]*\]\s*)+)[^{}\n]*?\bin\b/.exec(body)?.[1] ?? "";
+}
+
+const BACKGROUND_QUEUE =
+  /(?:\bDispatchQueue\.global|\bDispatchQueue|[qQ]ueue)\.(?:async|sync|asyncAfter|addOperation)$/;
+const MAIN_QUEUE =
+  /\b(?:DispatchQueue|OperationQueue)\.main\.(?:async|sync|asyncAfter|addOperation)$/;
+
+/**
+ * Which scope a "{" opens.
+ * @returns {{ scope: Scope, declares?: { name: string, view: boolean, main: boolean }, closure: boolean, member?: string,
+ *   callee: string }}
+ */
+function classify(statement, body, parent, inViewDir, types) {
+  const callee = calleeOf(statement);
+  const inner = { ...parent, noteDelegate: false };
+
+  const type = TYPE_DECLARATION.exec(statement);
+  if (type) {
+    const [, modifiers, kind, path, rest] = type;
+    const name = path.split(".").at(-1);
+    let tail = rest.replace(/\bwhere\b[\s\S]*$/, "");
+    for (let before = ""; before !== tail;) {
+      before = tail;
+      tail = tail.replace(/<[^<>]*>/g, " ");
+    }
+    const conforms = tail.includes(":") ? tail.slice(tail.indexOf(":") + 1) : "";
+    const known = kind === "extension" ? types.get(name) : undefined;
+    const isType = kind !== "actor" && kind !== "protocol";
+    const nonisolated = /\bnonisolated\b/.test(modifiers);
+    const view =
+      isType &&
+      (SWIFTUI_TYPE.test(conforms) ||
+        (kind === "extension" && SWIFTUI_TYPE.test(name)) ||
+        known?.view === true);
+    const platform =
+      isType &&
+      (PLATFORM_TYPE.test(conforms) || (kind === "extension" && PLATFORM_TYPE.test(name)));
+    const isolated =
+      isType &&
+      !nonisolated &&
+      (view || platform || /@MainActor\b/.test(modifiers) || known?.main === true);
+    // A type in a view directory that no rule above places is taken to be main-actor code; a known non-view is not.
+    const guessed = isType && !nonisolated && inViewDir && !known;
+    return {
+      callee,
+      closure: false,
+      declares: kind === "extension" ? undefined : { name, view, main: isolated },
+      scope: {
+        main: isolated || guessed,
+        isolated,
+        view: view || (guessed && kind === "extension"),
+        uiLayer: view || platform || guessed,
+        noteDelegate: isolated && /\bUNUserNotificationCenterDelegate\b/.test(conforms),
+        fits: false,
+      },
+    };
+  }
+
+  const member = MEMBER_DECLARATION.exec(statement);
+  // `var x = Task.detached {` is an expression, not a member's body.
+  if (member && !/(?:^|[^=!<>])=(?![=>])/.test(member[3].replace(/\([\s\S]*\)/, ""))) {
+    const [, modifiers, kind, rest] = member;
+    const builds =
+      /@ViewBuilder\b/.test(modifiers) || /(?::|->)\s*some\s+(?:SwiftUI\.)?View\s*$/.test(rest);
+    const scope = { ...inner, view: parent.view || builds, uiLayer: parent.uiLayer || builds };
+    if (/\bnonisolated\b(?!\()|@concurrent\b/.test(modifiers))
+      Object.assign(scope, { main: false, isolated: false });
+    else if (/@MainActor\b/.test(modifiers) || builds)
+      Object.assign(scope, { main: true, isolated: true });
+    return {
+      callee: "",
+      closure: false,
+      member: kind === "func" ? /^\s*(\w+)/.exec(rest)?.[1] : undefined,
+      scope,
+    };
+  }
+
+  // A closure or a control-flow block.
+  const attributes = closureAttributes(body);
+  const scope = { ...inner, fits: parent.fits || callee === "ViewThatFits" };
+  if (
+    /@MainActor\b/.test(attributes) ||
+    /\bMainActor\.(?:run|assumeIsolated)$/.test(callee) ||
+    MAIN_QUEUE.test(callee)
+  ) {
+    Object.assign(scope, { main: true, isolated: true });
+  } else if (
+    /@Sendable\b|@concurrent\b/.test(attributes) ||
+    /\bTask\.detached$/.test(callee) ||
+    BACKGROUND_QUEUE.test(callee)
+  ) {
+    Object.assign(scope, { main: false, isolated: false });
+  }
+  return { callee, closure: true, scope };
+}
+
+/**
+ * Walks every brace in `code`.
+ * @param {string} code blanked source
+ * @param {{ inViewDir: boolean, types: Map<string, { view: boolean, main: boolean }> }} context
+ * @param {(opened: ReturnType<typeof classify> & { at: number, statement: string, parent: Scope }) => void} [onOpen]
+ * @returns {(offset: number) => Scope}
+ */
+function walkScopes(code, { inViewDir, types }, onOpen) {
+  /** @type {Scope} */
+  const root = {
+    main: inViewDir,
+    isolated: false,
+    view: false,
+    uiLayer: inViewDir,
+    noteDelegate: false,
+    fits: false,
+  };
+  const stack = [{ scope: root, outer: "" }];
+  const starts = [0];
+  const scopes = [root];
+  let header = "";
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === "{") {
+      const parent = stack.at(-1).scope;
+      const statement = lastStatement(header);
+      const opened = classify(statement, code.slice(i + 1, i + 240), parent, inViewDir, types);
+      onOpen?.({ ...opened, at: i, statement, parent });
+      // Inside an open "(", what comes after the closing brace still belongs to this statement.
+      let depth = 0;
+      for (const c of statement) depth += c === "(" ? 1 : c === ")" ? -1 : 0;
+      stack.push({ scope: opened.scope, outer: depth > 0 ? statement : "" });
+      header = "";
+      starts.push(i + 1);
+      scopes.push(opened.scope);
+    } else if (ch === "}") {
+      header = stack.length > 1 ? stack.pop().outer : "";
+      starts.push(i + 1);
+      scopes.push(stack.at(-1).scope);
+    } else if (ch === ";") {
+      header = "";
+    } else {
+      header += ch;
+    }
+  }
+  return (offset) => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (starts[mid] <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return scopes[low];
+  };
+}
+
+/** Types by name across all files, so an extension in another file keeps its type's isolation. A view wins a clash. */
+export function collectTypes(codes) {
+  const types = new Map();
+  for (const code of codes) {
+    walkScopes(code, { inViewDir: false, types: new Map() }, ({ declares }) => {
+      if (!declares) return;
+      const known = types.get(declares.name);
+      types.set(declares.name, {
+        view: declares.view || known?.view === true,
+        main: declares.main || known?.main === true,
+      });
+    });
+  }
+  return types;
+}
+
+// ---- Rules ----------------------------------------------------------------------------------------------------------
+
+/** Rules that are one pattern in one kind of scope. @type {{ rule: string, in?: keyof Scope, pattern: RegExp, message: string }[]} */
+const PATTERNS = [
+  {
+    rule: "no-main-thread-sqlite",
+    in: "main",
+    pattern: /\bimport\s+SQLite3\b|\bsqlite3_\w+\s*\(/g,
+    message:
+      "SQLite runs synchronously and stalls the main thread: query it in an actor or Task.detached",
+  },
+  {
+    rule: "no-main-thread-sync-io",
+    in: "main",
+    pattern:
+      /\b(?:Data|NSData|String|NSString|UIImage|NSImage)\s*\(\s*contentsOf(?:File)?\s*:|\bFileHandle\s*\(\s*for(?:Reading|Writing|Updating)(?:From|AtPath)\s*:|\bFileManager\.default\s*\.\s*(?:contents|enumerator|subpaths)\s*\(|\.\s*(?:contentsOfDirectory|subpathsOfDirectory|attributesOfItem|createDirectory|createFile|copyItem|moveItem|removeItem|replaceItemAt)\s*\(\s*(?:at|atPath|withItemAt|\w+\s*,\s*withItemAt)\b/g,
+    message: "synchronous file access stalls the main thread: do it in an actor or Task.detached",
+  },
+  {
+    rule: "no-main-thread-sync-io",
+    in: "main",
+    // `write(to: defaults)` is a preference helper and `write(to: &text)` a text stream: neither is a file.
+    pattern: /\.\s*write\s*\(\s*to(?:File)?\s*:(?!\s*(?:defaults\b|userDefaults\b|&))/g,
+    message: "a synchronous file write stalls the main thread: do it in an actor or Task.detached",
+  },
+  {
+    rule: "no-main-thread-sync-io",
+    in: "main",
+    pattern: /\b(?:Process|NSTask)\s*\(\s*\)/g,
+    message: "starting a process blocks the main thread: run it in an actor or Task.detached",
+  },
+  {
+    rule: "no-main-thread-sync-io",
+    in: "main",
+    pattern:
+      /\bURLSession\.shared\.synchronous\w*|\bNSURLConnection\.sendSynchronousRequest\b|\bsynchronousDataTask\b/g,
+    message: "a synchronous request blocks the main thread: use async networking",
+  },
+  {
+    rule: "no-blocking-wait",
+    pattern:
+      /\bThread\.sleep\s*\(|(?<![.\w]|\bfunc\s)(?:(?:Darwin|Glibc)\.)?(?:usleep|nanosleep|sleep)\s*\(/g,
+    message: "a sleep that blocks its OS thread: use `try await Task.sleep(for:)`",
+  },
+  {
+    rule: "no-blocking-wait",
+    pattern: /\bDispatchSemaphore\s*\(|[\w)\]]\.wait\(\s*(?:timeout:|wallTimeout:|\))/g,
+    message:
+      "a blocking wait starves its thread and can deadlock: use async/await or a continuation",
+  },
+  {
+    rule: "no-blocking-wait",
+    pattern: /\bDispatchQueue\.main\.sync\b/g,
+    message: "DispatchQueue.main.sync deadlocks on the main thread: use @MainActor and await",
+  },
+  {
+    rule: "no-blocking-wait",
+    pattern: /\bRunLoop\.(?:main|current)\.run\b|\bCFRunLoopRun(?:InMode)?\s*\(/g,
+    message: "spinning a run loop re-enters code and stalls: use async/await",
+  },
+  {
+    rule: "no-blocking-wait",
+    pattern: /\.waitUntilExit\s*\(/g,
+    message:
+      "waitUntilExit() blocks its thread until the process ends: resume a continuation from terminationHandler",
+  },
+  {
+    rule: "no-view-timer",
+    in: "view",
+    pattern: /\bTimer\s*\.\s*(?:publish|scheduledTimer)\s*\(/g,
+    message:
+      "a Timer in a view keeps firing while the view is hidden: use a `.task` loop that stops with it",
+  },
+  {
+    rule: "no-per-frame-keyboard-observer",
+    in: "uiLayer",
+    pattern: /\bkeyboard(?:Will|Did)ChangeFrameNotification\b/g,
+    message:
+      "fires up to 120 times a second while the keyboard is dragged: observe keyboardWillShow and keyboardWillHide",
+  },
+];
+
+const ISOLATION_FIX = "start the closure with `@Sendable`, or pass a nonisolated function";
+
+/** Calls whose completion handler the system runs on a queue of its own. */
+const SYSTEM_CALLBACK =
+  /(?:^|\.)(?:ASWebAuthenticationSession|loadItem|loadObject|loadDataRepresentation|loadFileRepresentation|loadInPlaceFileRepresentation)$|\bUNUserNotificationCenter\.current\.(?:add|requestAuthorization|getNotificationSettings|getNotificationCategories|getPendingNotificationRequests|getDeliveredNotifications|setBadgeCount)$/;
+
+const TEXT_INPUTS = ["TextField", "SecureField", "TextEditor"];
+const SCROLLABLES = ["ScrollView", "List", "Form"];
+
+const callTo = (names) => new RegExp(`\\b(?:${names.join("|")})\\s*\\(`);
+
+/**
+ * All findings in one file, before opt-outs.
+ * @param {string} code blanked source
+ * @param {(offset: number) => number} lineAt
+ * @param {Config} config
+ * @param {{ path: string, types: Map<string, { view: boolean, main: boolean }> }} file
+ * @returns {Finding[]}
+ */
+function findAll(code, lineAt, config, { path, types }) {
+  /** @type {Finding[]} */
+  const findings = [];
+  const report = (rule, offset, message) => findings.push({ rule, line: lineAt(offset), message });
+  const inViewDir = config.viewDirs.some((dir) =>
+    path.startsWith(dir.endsWith("/") ? dir : `${dir}/`),
+  );
+
+  const scopeAt = walkScopes(code, { inViewDir, types }, (opened) => {
+    const { callee, closure, member, parent, statement, at } = opened;
+    if (member === "userNotificationCenter" && parent.noteDelegate && opened.scope.main) {
+      report(
+        "system-callback-isolation",
+        at,
+        "the system may call this delegate method off the main thread, where a main-actor method traps: mark it nonisolated",
+      );
+    }
+    if (
+      !closure ||
+      !parent.isolated ||
+      /@Sendable\b/.test(closureAttributes(code.slice(at + 1, at + 240)))
+    )
+      return;
+    if (SYSTEM_CALLBACK.test(callee)) {
+      const name = callee.split(".").at(-1);
+      report(
+        "system-callback-isolation",
+        at,
+        `${name} calls back off the main thread, where a main-actor closure traps: ${ISOLATION_FIX}`,
+      );
+    } else if (callee === "Canvas" && /\brendersAsynchronously\s*:\s*true\b/.test(statement)) {
+      report(
+        "system-callback-isolation",
+        at,
+        `an asynchronous Canvas draws off the main thread, where a main-actor closure traps: ${ISOLATION_FIX}`,
+      );
+    } else if (callee === "ForEach" && parent.fits) {
+      report(
+        "system-callback-isolation",
+        at,
+        `SwiftUI can measure ViewThatFits' rows on its render thread, where a main-actor closure traps: ${ISOLATION_FIX}`,
+      );
+    }
+  });
+
+  for (const { rule, in: where, pattern, message } of PATTERNS) {
+    for (const match of code.matchAll(pattern)) {
+      if (where && !scopeAt(match.index)[where]) continue;
+      // `await sleep(...)` and `await group.wait()` suspend; they do not block.
+      const line = code.slice(code.lastIndexOf("\n", match.index) + 1, match.index);
+      if (rule === "no-blocking-wait" && /\bawait\s[^;{}]*$/.test(line)) continue;
+      report(rule, match.index, message);
+    }
+  }
+  for (const { call, reason } of config.heavyCalls) {
+    const start = call.startsWith(".") ? "" : "(?<![\\w.])";
+    for (const match of code.matchAll(new RegExp(`${start}${escapeRegExp(call)}\\s*\\(`, "g"))) {
+      const scope = scopeAt(match.index);
+      if (scope.main && !/\bfunc\s+$/.test(code.slice(0, match.index).slice(-8))) {
+        report(
+          "no-main-thread-heavy-call",
+          match.index,
+          `${call}(...) on the main actor: ${reason}`,
+        );
+      }
+    }
+  }
+
+  // Text that redraws every second.
+  if (!config.widgetAllowlist.some((glob) => matchesGlob(path, glob))) {
+    for (const match of code.matchAll(/\bText\s*\(/g)) {
+      const args = topLevelArguments(code, match.index + match[0].length - 1);
+      if (/\bstyle\s*:\s*\.(?:relative|timer)\b|\btimerInterval\s*:/.test(args)) {
+        report(
+          "no-live-relative-timer-text",
+          match.index,
+          "redraws every second: format the elapsed time once a minute instead",
+        );
+      }
+    }
+  }
+  for (const match of code.matchAll(
+    /\bTimelineView\s*\(\s*(?:\.(?:everyMinute|periodic)\b|(?:EveryMinute|Periodic)TimelineSchedule\b)/g,
+  )) {
+    report(
+      "no-raw-timeline-view",
+      match.index,
+      "keeps ticking while the view is covered or away: use a schedule that pauses",
+    );
+  }
+
+  findSearchBindings(code, config, report);
+  if (config.keyboardDismissHelper) findKeyboardDismissal(code, config, path, report);
+  return findings;
+}
+
+/** .searchable(text:) must be bound to a local @State String or to a debounced query's raw text. */
+function findSearchBindings(code, config, report) {
+  const calls = [...code.matchAll(/(?<![\w])searchable\s*\(/g)];
+  if (calls.length === 0) return;
+  const names = (pattern) => new Set([...code.matchAll(pattern)].map((match) => match[1]));
+  const local = names(
+    /@State\b[^\n=:]*\bvar\s+(\w+)\s*(?::\s*String\b(?!\?)|=\s*(?:"|String\s*\())/g,
+  );
+  for (const bound of names(/@Binding\b[^\n=:]*\bvar\s+(\w+)/g)) local.delete(bound);
+
+  const debounced = config.debouncedSearch.map(({ type, property }) => {
+    const queries = names(new RegExp(`\\b(\\w+)\\s*(?::\\s*${type}\\b|=\\s*${type}\\s*\\()`, "g"));
+    for (const match of code.matchAll(/@Bindable\s+var\s+(\w+)\s*=\s*(\w+)\b/g)) {
+      if (queries.has(match[2])) queries.add(match[1]);
+    }
+    return { queries, property };
+  });
+
+  for (const call of calls) {
+    if (/\bfunc\s+$/.test(code.slice(Math.max(0, call.index - 8), call.index))) continue;
+    const open = call.index + call[0].length - 1;
+    const close = closing(code, open);
+    const args = code.slice(open + 1, close < 0 ? code.length : close);
+    const label = /(?:^|,)\s*text\s*:\s*/.exec(args);
+    if (!label) continue;
+    const from = label.index + label[0].length;
+    let depth = 0;
+    let to = from;
+    for (; to < args.length; to += 1) {
+      if ("([{".includes(args[to])) depth += 1;
+      else if (")]}".includes(args[to])) depth -= 1;
+      else if (args[to] === "," && depth === 0) break;
+    }
+    const binding = args.slice(from, to).replace(/\s+/g, " ").trim();
+    const state = /^\$(\w+)$/.exec(binding)?.[1];
+    const safe =
+      (state && local.has(state)) ||
+      debounced.some(({ queries, property }) => {
+        const direct = new RegExp(`^\\$(\\w+)\\.${property}$`).exec(binding);
+        const wrapped = new RegExp(
+          `^Binding\\s*(?:\\(\\s*get:\\s*)?\\{\\s*(?:self\\.)?(\\w+)\\.${property}\\s*\\}\\s*,?\\s*set:\\s*\\{\\s*(?:self\\.)?\\1\\.${property}\\s*=\\s*\\$0\\s*\\}\\s*\\)?$`,
+        ).exec(binding);
+        const query = direct?.[1] ?? wrapped?.[1];
+        return query !== undefined && queries.has(query);
+      });
+    if (!safe) {
+      report(
+        "no-raw-searchable-model-binding",
+        call.index,
+        `text: ${binding} can redraw a whole screen on each key: bind to a local @State String or a debounced query`,
+      );
+    }
+  }
+}
+
+/** Keyboard dismissal goes through one helper per repo, so every screen dismisses the same way. */
+function findKeyboardDismissal(code, config, path, report) {
+  const helpers = [config.keyboardDismissHelper].flat();
+  const use = `use ${helpers[0]}(...)`;
+  for (const match of code.matchAll(
+    /\bToolbarItem(?:Group)?\s*\([^)]*\bplacement\s*:\s*\.keyboard\b|\.inputAccessoryView\s*=|\bbarButtonSystemItem\s*:\s*\.done\b/g,
+  )) {
+    report(
+      "no-floating-keyboard-toolbar",
+      match.index,
+      `floats over the content and reloads the input views: ${use}`,
+    );
+  }
+  if (config.keyboardDismissHelperFiles.some((glob) => matchesGlob(path, glob))) return;
+
+  for (const match of code.matchAll(
+    /\.\s*(?:scrollDismissesKeyboard|dismissesKeyboard|endEditing)\s*\(|\bresignFirstResponder\b/g,
+  )) {
+    const called =
+      /[\w.\s]*$/.exec(code.slice(Math.max(0, match.index - 80), match.index))[0] + match[0];
+    const isHelper = helpers.some((helper) => called.replace(/[\s(]/g, "").endsWith(helper));
+    if (!isHelper)
+      report(
+        "raw-keyboard-dismissal",
+        match.index,
+        `dismisses the keyboard in its own way: ${use}`,
+      );
+  }
+  for (const match of code.matchAll(/\.\s*onTapGesture\b/g)) {
+    let at = skipSpace(code, match.index + match[0].length);
+    let body = "";
+    if (code[at] === "(") {
+      const close = closing(code, at);
+      body = code.slice(at, close + 1);
+      at = skipSpace(code, close + 1);
+    }
+    if (code[at] === "{") body += code.slice(at, closing(code, at) + 1);
+    if (
+      /\bdismissKeyboard\b|\w*Keyboard\.dismiss\b|\b(?:is)?(?:focused|writing|searchFocused|focus)\s*=\s*(?:false|nil)\b/i.test(
+        body,
+      )
+    ) {
+      report(
+        "raw-keyboard-dismissal",
+        match.index,
+        `a tap gesture swallows taps on controls: ${use}`,
+      );
+    }
+  }
+
+  if (config.keyboardInputContainers === undefined) return;
+  const inputs = [...TEXT_INPUTS, ...config.keyboardInputViews];
+  const hasInput =
+    callTo(inputs).test(code) ||
+    /\.\s*searchable\s*\(|@FocusState\b|\bUIText(?:Field|View)\b/.test(code);
+  const helped = new RegExp(`(?:${helpers.map(escapeRegExp).join("|")})\\s*\\(`);
+  const containers = [...SCROLLABLES, ...config.keyboardInputContainers];
+  for (const match of code.matchAll(new RegExp(`\\b(${containers.join("|")})\\b`, "g"))) {
+    const name = match[1];
+    const before = code.slice(Math.max(0, match.index - 40), match.index);
+    if (
+      /(?:\.|\b(?:struct|class|enum|protocol|typealias|extension|func|case|is|as[?!]?)\s|:|->|\[)\s*$/.test(
+        before,
+      )
+    )
+      continue;
+    let at = skipSpace(code, match.index + name.length);
+    if (code[at] !== "(" && code[at] !== "{") continue;
+    if (code[at] === "(") {
+      const close = closing(code, at);
+      const args = code.slice(at, close);
+      if (name === "ScrollView" && /\.horizontal\b/.test(args) && !/\.vertical\b/.test(args))
+        continue;
+      at = skipSpace(code, close + 1);
+    }
+    if (name === "ScrollView" && !hasInput) continue;
+    if (code[at] === "{") at = closing(code, at) + 1;
+    if (helped.test(chainedModifiers(code, at)) || helped.test(enclosingMember(code, match.index)))
+      continue;
+    report("missing-keyboard-dismissal", match.index, `${name} can hold text input: ${use} on it`);
+  }
+}
+
+/** The modifiers chained after an expression that ends at `from`. */
+function chainedModifiers(code, from) {
+  let i = skipSpace(code, from);
+  while (code[i] === ".") {
+    i = skipSpace(code, i + 1 + /^\w*/.exec(code.slice(i + 1, i + 80))[0].length);
+    while (code[i] === "(" || code[i] === "{") {
+      const close = closing(code, i);
+      if (close < 0) return code.slice(from);
+      i = skipSpace(code, close + 1);
+      const label = /^\w+\s*:\s*\{/.exec(code.slice(i, i + 80));
+      if (label) i += label[0].length - 1;
+    }
+  }
+  return code.slice(from, i);
+}
+
+/** The body of the innermost func or var around `offset`. */
+function enclosingMember(code, offset) {
+  const braces = [];
+  for (let i = 0; i < offset; i += 1) {
+    if (code[i] === "{") braces.push(i);
+    else if (code[i] === "}") braces.pop();
+  }
+  for (const brace of braces.reverse()) {
+    const header = code.slice(
+      Math.max(code.lastIndexOf("{", brace - 1), code.lastIndexOf("}", brace - 1)) + 1,
+      brace,
+    );
+    const member = MEMBER_DECLARATION.exec(lastStatement(header));
+    if (member && !/(?:^|[^=!<>])=(?![=>])/.test(member[3].replace(/\([\s\S]*\)/, ""))) {
+      return code.slice(brace, closing(code, brace) + 1);
+    }
+  }
+  return "";
+}
+
+// ---- Opt-outs -------------------------------------------------------------------------------------------------------
+
+/** Reads the apple-lint comments of a file: which rules each line allows, and the comments that say nothing. */
+function readOptOuts(source, code) {
+  const allowed = new Map();
+  /** @type {Finding[]} */
+  const invalid = [];
+  const codeLines = code.split("\n");
+  source.split("\n").forEach((line, index) => {
+    const at = line.search(/\/\/.*\bapple-lint:/);
+    // Not a comment when the code keeps the slashes' place: a string, which blanking leaves between its quotes.
+    if (at < 0 || isInString(codeLines[index], at)) return;
+    const match = /\bapple-lint:\s*allow\s+([\w-]+)\s*:\s*(.*?)\s*$/.exec(line);
+    if (
+      match &&
+      match[1] in RULES &&
+      match[1] !== "invalid-opt-out" &&
+      match[2].length >= MIN_REASON
+    ) {
+      allowed.set(index + 1, (allowed.get(index + 1) ?? new Set()).add(match[1]));
+    } else {
+      invalid.push({
+        rule: "invalid-opt-out",
+        line: index + 1,
+        message: `write \`// apple-lint: allow <rule>: <reason>\` with a known rule and a reason of ${MIN_REASON} or more characters`,
+      });
+    }
+  });
+  const lines = source.split("\n");
+  const isAllowed = ({ rule, line }) => {
+    if (allowed.get(line)?.has(rule)) return true;
+    for (
+      let above = line - 1;
+      above >= line - 2 && /^\s*\/\//.test(lines[above - 1] ?? "");
+      above -= 1
+    ) {
+      if (allowed.get(above)?.has(rule)) return true;
+    }
+    return false;
+  };
+  return { isAllowed, invalid };
+}
+
+/** Whether `column` of a blanked line lies inside a one-line string literal. */
+function isInString(codeLine, column) {
+  return (codeLine.slice(0, column).split('"').length - 1) % 2 === 1;
+}
+
+/**
+ * The findings of one file.
+ * @param {string} path repo-relative path
+ * @param {string} source
+ * @param {Partial<Config>} [options]
+ * @param {Map<string, { view: boolean, main: boolean }>} [types]
+ * @returns {Finding[]}
+ */
+export function checkSource(path, source, options = {}, types) {
+  const config = { ...DEFAULTS, ...options };
+  const code = blankCommentsAndStrings(source);
+  const { isAllowed, invalid } = readOptOuts(source, code);
+  const found = findAll(code, lineFinder(code), config, {
+    path,
+    types: types ?? collectTypes([code]),
+  });
+  return [...invalid, ...found.filter((finding) => !isAllowed(finding))].sort(
+    (a, b) => a.line - b.line || a.rule.localeCompare(b.rule),
+  );
+}
+
+// ---- Config ---------------------------------------------------------------------------------------------------------
+
+/**
+ * @typedef {object} Config
+ * @property {string} version
+ * @property {string} [sha256]
+ * @property {string[]} roots
+ * @property {string[]} viewDirs
+ * @property {string[]} widgetAllowlist
+ * @property {{ path: string, reason: string }[]} exclude
+ * @property {{ call: string, reason: string }[]} heavyCalls
+ * @property {{ type: string, property: string }[]} debouncedSearch
+ * @property {string | string[]} [keyboardDismissHelper]
+ * @property {string[]} keyboardDismissHelperFiles
+ * @property {string[]} keyboardInputViews
+ * @property {string[]} [keyboardInputContainers]
+ * @property {Record<string, { disabled?: boolean, exclude?: string[], severity?: string, reason?: string }>} ruleOverrides
+ */
+
+/** @type {Config} */
+const DEFAULTS = {
+  version: VERSION,
+  roots: [],
+  viewDirs: [],
+  widgetAllowlist: [],
+  exclude: [],
+  heavyCalls: [],
+  debouncedSearch: [],
+  keyboardDismissHelperFiles: [],
+  keyboardInputViews: [],
+  ruleOverrides: {},
+};
+const KEYS = new Set([
+  ...Object.keys(DEFAULTS),
+  "$schema",
+  "sha256",
+  "keyboardDismissHelper",
+  "keyboardInputContainers",
+]);
+
+export class ConfigError extends Error {}
+
+const strings = (value) =>
+  Array.isArray(value) && value.every((item) => typeof item === "string" && item !== "");
+const hasReason = (entry) =>
+  typeof entry?.reason === "string" && entry.reason.trim().length >= MIN_REASON;
+
+/**
+ * Checks a parsed .apple-lint.json and fills in its defaults.
+ * @param {Record<string, unknown>} raw
+ * @returns {Config}
+ */
+export function parseConfig(raw) {
+  const problems = [];
+  const config = /** @type {Config} */ ({ ...DEFAULTS, ...raw });
+  for (const key of Object.keys(raw)) if (!KEYS.has(key)) problems.push(`unknown key "${key}"`);
+  if (typeof raw.version !== "string")
+    problems.push('"version" must name the release, such as "v1.0.0"');
+  if (!strings(config.roots) || config.roots.length === 0)
+    problems.push('"roots" must list the source folders to check');
+  for (const key of [
+    "viewDirs",
+    "widgetAllowlist",
+    "keyboardDismissHelperFiles",
+    "keyboardInputViews",
+  ]) {
+    if (!strings(config[key])) problems.push(`"${key}" must be a list of strings`);
+  }
+  if (config.keyboardInputContainers !== undefined && !strings(config.keyboardInputContainers)) {
+    problems.push('"keyboardInputContainers" must be a list of strings');
+  }
+  const listOf = (key, fields) => {
+    const list = config[key];
+    const ok =
+      Array.isArray(list) &&
+      list.every((entry) => fields.every((field) => typeof entry?.[field] === "string"));
+    if (!ok) problems.push(`"${key}" must list objects with ${fields.join(" and ")}`);
+    else if (fields.includes("reason") && !list.every(hasReason)) {
+      problems.push(`each "${key}" entry needs a reason of ${MIN_REASON} or more characters`);
+    }
+  };
+  if (
+    config.keyboardDismissHelper !== undefined &&
+    !strings([config.keyboardDismissHelper].flat())
+  ) {
+    problems.push(
+      '"keyboardDismissHelper" must be a name such as ".dismissesKeyboard", or a list of names',
+    );
+  }
+  listOf("exclude", ["path", "reason"]);
+  listOf("heavyCalls", ["call", "reason"]);
+  listOf("debouncedSearch", ["type", "property"]);
+  for (const [rule, override] of Object.entries(config.ruleOverrides)) {
+    if (!(rule in RULES) || rule === "invalid-opt-out")
+      problems.push(`ruleOverrides: unknown rule "${rule}"`);
+    for (const key of Object.keys(override)) {
+      if (!["disabled", "exclude", "severity", "reason"].includes(key))
+        problems.push(`${rule}: unknown key "${key}"`);
+    }
+    if (override.severity !== undefined && !["warn", "error"].includes(override.severity)) {
+      problems.push(`${rule}: "severity" is "warn" or "error"`);
+    }
+    if (override.exclude !== undefined && !strings(override.exclude))
+      problems.push(`${rule}: "exclude" must list paths`);
+    if (!hasReason(override))
+      problems.push(`${rule}: an override needs a reason of ${MIN_REASON} or more characters`);
+  }
+  if (!config.keyboardDismissHelper && !config.ruleOverrides["raw-keyboard-dismissal"]?.disabled) {
+    problems.push('set "keyboardDismissHelper", or disable "raw-keyboard-dismissal" with a reason');
+  }
+  if (problems.length > 0)
+    throw new ConfigError(problems.map((problem) => `${CONFIG_FILE}: ${problem}`).join("\n"));
+  return config;
+}
+
+/** `**` crosses folders, `*` stays in one. */
+export function matchesGlob(path, glob) {
+  const pattern = glob
+    .split(/(\*\*\/?|\*)/)
+    .map((part) => {
+      if (part === "**/") return "(?:.*/)?";
+      if (part === "**") return ".*";
+      return part === "*" ? "[^/]*" : part.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
+    })
+    .join("");
+  return new RegExp(`^${pattern}$`).test(path);
+}
+
+// ---- Repository -----------------------------------------------------------------------------------------------------
+
+const BUILD_FOLDERS = new Set([".build", "build", "DerivedData", "node_modules", "Pods"]);
+
+function swiftFiles(dir) {
+  return readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return BUILD_FOLDERS.has(entry.name) ? [] : swiftFiles(path);
+      return entry.name.endsWith(".swift") ? [path] : [];
+    });
+}
+
+/**
+ * Checks every Swift file under the config's roots.
+ * @param {string} root
+ * @param {Config} config
+ * @returns {{ files: number, errors: (Finding & { path: string })[], warnings: (Finding & { path: string })[] }}
+ */
+export function checkRepo(root, config) {
+  const missing = config.roots.filter((dir) => !existsSync(join(root, dir)));
+  if (missing.length > 0)
+    throw new ConfigError(`${CONFIG_FILE}: roots that do not exist: ${missing.join(", ")}`);
+  const files = config.roots
+    .flatMap((dir) => swiftFiles(join(root, dir)))
+    .map((file) => ({
+      path: relative(root, file).replaceAll("\\", "/"),
+      source: readFileSync(file, "utf8"),
+    }))
+    .filter(({ path }) => !config.exclude.some((entry) => matchesGlob(path, entry.path)));
+  const types = collectTypes(files.map(({ source }) => blankCommentsAndStrings(source)));
+  const errors = [];
+  const warnings = [];
+  for (const { path, source } of files) {
+    for (const finding of checkSource(path, source, config, types)) {
+      const override = config.ruleOverrides[finding.rule];
+      if (override?.disabled || override?.exclude?.some((glob) => matchesGlob(path, glob)))
+        continue;
+      (override?.severity === "warn" ? warnings : errors).push({ path, ...finding });
+    }
+  }
+  return { files: files.length, errors, warnings };
+}
+
+/** Files that name a version of this pack: workflows, and SwiftLint configs up to two folders down. */
+export function pinFiles(root) {
+  const list = (dir, pattern) =>
+    existsSync(join(root, dir))
+      ? readdirSync(join(root, dir), { withFileTypes: true })
+          .filter((entry) => entry.isFile() && pattern.test(entry.name))
+          .map((entry) => join(dir, entry.name))
+      : [];
+  const folders = readdirSync(root, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() && !entry.name.startsWith(".") && !BUILD_FOLDERS.has(entry.name),
+    )
+    .map((entry) => entry.name);
+  return [
+    list(".github/workflows", /\.ya?ml$/),
+    ...[".", ...folders].map((dir) => list(dir, /^\.swiftlint.*\.yml$/)),
+  ].flat();
+}
+
+export const PIN = /(\bapple-lint(?:\/\.github\/workflows\/apple-lint\.yml@|\/))(v\d+\.\d+\.\d+)/g;
+
+/** Places in the repo that use another version of this pack than .apple-lint.json. */
+export function versionDrift(root, version) {
+  return pinFiles(root).flatMap((path) =>
+    [...readFileSync(join(root, path), "utf8").matchAll(PIN)]
+      .filter((match) => match[2] !== version)
+      .map((match) => `${path} uses ${match[2]}; ${CONFIG_FILE} says ${version}`),
+  );
+}
+
+/** Counts by rule and file: `{ rule: { path: count } }`. */
+export function countFindings(findings) {
+  const counts = {};
+  for (const { rule, path } of findings) {
+    counts[rule] ??= {};
+    counts[rule][path] = (counts[rule][path] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/**
+ * Splits findings into new ones and known debt. The baseline may only shrink: a count that is too high also fails.
+ * @param {(Finding & { path: string })[]} findings
+ * @param {Record<string, Record<string, number>>} baseline
+ */
+export function applyBaseline(findings, baseline) {
+  const counts = countFindings(findings);
+  const fresh = findings.filter(
+    ({ rule, path }) => counts[rule][path] > (baseline[rule]?.[path] ?? 0),
+  );
+  const stale = Object.entries(baseline).flatMap(([rule, paths]) =>
+    Object.entries(paths)
+      .filter(([path, count]) => (counts[rule]?.[path] ?? 0) < count)
+      .map(([path, count]) => ({ rule, path, count, now: counts[rule]?.[path] ?? 0 })),
+  );
+  return { fresh, stale, known: findings.length - fresh.length };
+}
+
+const readJson = (path) => {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    throw new ConfigError(`${path}: ${error.message}`);
+  }
+};
+
+export function writeBaseline(path, counts) {
+  const sorted = Object.fromEntries(
+    Object.entries(counts)
+      .sort()
+      .map(([rule, paths]) => [rule, Object.fromEntries(Object.entries(paths).sort())]),
+  );
+  writeFileSync(path, `${JSON.stringify(sorted, null, 2)}\n`);
+}
+
+function main() {
+  const { values } = parseArgs({
+    options: {
+      root: { type: "string", default: "." },
+      "list-rules": { type: "boolean", default: false },
+      "init-baseline": { type: "boolean", default: false },
+      "update-baseline": { type: "boolean", default: false },
+      version: { type: "boolean", default: false },
+    },
+  });
+  if (values.version) return console.log(VERSION);
+  if (values["list-rules"]) {
+    for (const [rule, what] of Object.entries(RULES)) console.log(`${rule}: ${what}`);
+    return;
+  }
+  const root = resolve(values.root);
+  const config = parseConfig(readJson(join(root, CONFIG_FILE)));
+  const drift =
+    config.version === VERSION
+      ? versionDrift(root, VERSION)
+      : [`this is ${VERSION}; ${CONFIG_FILE} says ${config.version}`];
+  const { files, errors, warnings } = checkRepo(root, config);
+
+  const baselinePath = join(root, BASELINE_FILE);
+  if (values["init-baseline"]) {
+    if (existsSync(baselinePath))
+      throw new ConfigError(`${BASELINE_FILE} exists: it can only shrink (--update-baseline)`);
+    writeBaseline(baselinePath, countFindings(errors));
+  }
+  const baseline = existsSync(baselinePath) ? readJson(baselinePath) : {};
+  let { fresh, stale, known } = applyBaseline(errors, baseline);
+  if (values["update-baseline"]) {
+    for (const { rule, path, now } of stale) {
+      if (now > 0) baseline[rule][path] = now;
+      else delete baseline[rule][path];
+      if (Object.keys(baseline[rule]).length === 0) delete baseline[rule];
+    }
+    writeBaseline(baselinePath, baseline);
+    stale = [];
+  }
+
+  for (const { path, line, rule, message } of warnings)
+    console.log(`${path}:${line}: warning: [${rule}] ${message}`);
+  for (const { path, line, rule, message } of fresh)
+    console.error(`${path}:${line}: error: [${rule}] ${message}`);
+  for (const { path, rule, count, now } of stale) {
+    console.error(
+      `${path}: error: [${rule}] ${BASELINE_FILE} allows ${count} and ${now} are left: run with --update-baseline`,
+    );
+  }
+  for (const problem of drift) console.error(`error: [version] ${problem}`);
+  const failures = fresh.length + stale.length + drift.length;
+  const summary = `${files} Swift files, ${fresh.length} new, ${known} in the baseline, ${warnings.length} warnings`;
+  if (failures > 0) {
+    console.error(`apple-lint ${VERSION}: failed (${summary})`);
+    if (fresh.length > 0)
+      console.error(
+        "A justified exception is `// apple-lint: allow <rule>: <reason>` on the line or just above it.",
+      );
+    process.exitCode = 1;
+  } else {
+    console.log(`apple-lint ${VERSION}: passed (${summary})`);
+  }
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    main();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

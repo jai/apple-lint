@@ -1,0 +1,31 @@
+# common.yml with DurableNetworking's rules as its parent. Generated: edit common.yml.
+parent_config: https://raw.githubusercontent.com/jai/durable-networking/v0.4.0/swiftlint/hosts.yml
+
+opt_in_rules:
+  - fatal_error_message
+  - unhandled_throwing_task
+
+custom_rules:
+  # With continueAfterFailure = false, XCTest ends the process (exit 75) at the first failed assertion of a test case
+  # that overrides setUp or tearDown as async. xcodebuild takes that for a crash and skips -retry-tests-on-failure.
+  ui_test_no_async_setup_teardown:
+    name: Synchronous UI test setUp and tearDown
+    included: '/\w*(?:UITests|UITestSupport|E2ETests)/.*\.swift$'
+    regex: '\bfunc\s+(?:setUp|tearDown)(?:WithError)?\s*\(\s*\)\s*async\b'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "An async setUp or tearDown ends the test process at the first failure, so retries never run: override setUpWithError() or tearDownWithError()."
+    severity: error
+  unit_test_no_io:
+    name: Unit tests do no I/O
+    included: '/(?:Unit|\w+UnitTests)/.*\.swift$'
+    regex: '\b(?:FileManager|UserDefaults|NSUbiquitousKeyValueStore|SecItem\w+)\b|\bURLSession\b|\bProcess\s*\(|\b(?:Data|String)\s*\(\s*contentsOf(?:File)?\s*:'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "A unit test stays in the process: inject a fake, or move the test to the integration target."
+    severity: error
+  unit_test_no_real_time:
+    name: Unit tests do not wait
+    included: '/(?:Unit|\w+UnitTests)/.*\.swift$'
+    regex: '\b(?:Thread|Task)\.sleep\b|\busleep\s*\(|\b(?:Continuous|Suspending)Clock\s*\(|\basyncAfter\s*\('
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "A unit test does not wait on the clock: inject a clock and advance it."
+    severity: error

@@ -1,0 +1,30 @@
+# apple-lint on the calling repo. It runs the repo's own launcher, so CI and `make lint` run the same pinned release.
+name: apple-lint
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: The runner's label or labels, as JSON
+        type: string
+        default: '"ubuntu-24.04"'
+      launcher:
+        description: The repo's copy of bin/launch.mjs
+        type: string
+        default: scripts/apple-lint.mjs
+
+permissions:
+  contents: read
+
+jobs:
+  apple-lint:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: node "$LAUNCHER"
+        env:
+          LAUNCHER: ${{ inputs.launcher }}
