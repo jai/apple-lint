@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // apple-lint: static checks for Swift and SwiftUI code that stalls the main thread, wakes the CPU for nothing, traps
-// under Swift 6, dismisses the keyboard in its own way or breaks an iOS convention. No dependencies: Node 24 runs this
-// one file.
+// under Swift 6, dismisses the keyboard in its own way, breaks an iOS convention, rebuilds what the platform owns
+// (notification removal and loudness, categories, Live Activity staleness) or writes an interval as a number outside
+// the repo's frequency files. No dependencies: Node 24 runs this file.
 //
 // Each repo has an .apple-lint.json (README.md lists its keys). `apple-lint --list-rules` prints the rules.
 // A justified exception is a comment on the line, or in the two comment lines above it:
@@ -12,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 /** Set to the release tag when the pack is published. */
-export const VERSION = "v1.1.0";
+export const VERSION = "v1.2.0";
 export const CONFIG_FILE = ".apple-lint.json";
 export const BASELINE_FILE = "apple-lint-baseline.json";
 const MIN_REASON = 5;
@@ -52,6 +53,16 @@ export const RULES = {
   "keyboard-traps-content": "a keyboard that a scroll cannot dismiss, or that covers the content",
   "no-fixed-text-size": "text that does not follow Dynamic Type, or stops before its largest sizes",
   "no-single-appearance-color": "a colour or scheme that is right only in light mode",
+  "notification-removal-outside-guard":
+    "removing delivered or pending notifications outside the repo's one guarded removal path",
+  "no-alert-audio-loop":
+    "the app playing its own looping or background sound to get attention, beside the notification's own",
+  "notification-categories-replace":
+    "setNotificationCategories without reading the registered set first, which drops the categories other targets added",
+  "live-activity-without-stale-date":
+    "Live Activity content with no stale date, so the Lock Screen keeps showing it as current",
+  "literal-interval":
+    "a network, refresh or wake-up interval written as a number outside the repo's frequency files",
   "invalid-opt-out": "an apple-lint comment without a known rule and a reason",
 };
 
@@ -566,6 +577,48 @@ const ISOLATION_FIX = "start the closure with `@Sendable`, or pass a nonisolated
 const SYSTEM_CALLBACK =
   /(?:^|\.)(?:ASWebAuthenticationSession|loadItem|loadObject|loadDataRepresentation|loadFileRepresentation|loadInPlaceFileRepresentation)$|\bUNUserNotificationCenter\.current\.(?:add|requestAuthorization|getNotificationSettings|getNotificationCategories|getPendingNotificationRequests|getDeliveredNotifications|setBadgeCount)$/;
 
+/** SwiftUI calls these closures while it updates the view graph, which can run off the main thread. */
+const GRAPH_CLOSURE =
+  /(?:^|\.)(?:transaction|transformEnvironment|transformPreference|onScrollGeometryChange|containerRelativeFrame)$/;
+
+/**
+ * Whether the closure opened after `statement` is the one SwiftUI runs during the update: the first trailing closure or
+ * the last unlabelled argument, and for onScrollGeometryChange only its transform (`of:`), never `action:`.
+ */
+function isGraphClosure(callee, statement) {
+  const name = callee.split(".").at(-1);
+  let depth = 0;
+  let open = -1;
+  for (let i = statement.length - 1; i >= 0; i -= 1) {
+    if (")]".includes(statement[i])) depth += 1;
+    else if ("([".includes(statement[i]) && (depth -= 1) < 0) {
+      open = i;
+      break;
+    }
+  }
+  if (open < 0) {
+    const tail = statement.trimEnd();
+    if (/\w+\s*:$/.test(tail)) return false;
+    if (name !== "onScrollGeometryChange") return true;
+    // With the transform given as `of:`, the trailing closure is the action.
+    const args = tail.endsWith(")") ? tail.slice(opening(tail, tail.length - 1)) : "";
+    return !/[(,]\s*of\s*:/.test(args);
+  }
+  let segment = statement.slice(open + 1);
+  depth = 0;
+  for (let i = segment.length - 1; i >= 0; i -= 1) {
+    if (")]}".includes(segment[i])) depth += 1;
+    else if ("([{".includes(segment[i])) depth -= 1;
+    else if (segment[i] === "," && depth === 0) {
+      segment = segment.slice(i + 1);
+      break;
+    }
+  }
+  const label = /^\s*(\w+)\s*:\s*$/.exec(segment)?.[1];
+  if (name === "onScrollGeometryChange") return label === "of";
+  return label === undefined && segment.trim() === "";
+}
+
 const TEXT_INPUTS = ["TextField", "SecureField", "TextEditor"];
 const SCROLLABLES = ["ScrollView", "List", "Form"];
 
@@ -621,6 +674,13 @@ function findAll(code, lineAt, config, { path, types }) {
         at,
         `SwiftUI can measure ViewThatFits' rows on its render thread, where a main-actor closure traps: ${ISOLATION_FIX}`,
       );
+    } else if (parent.view && GRAPH_CLOSURE.test(callee) && isGraphClosure(callee, statement)) {
+      const name = callee.split(".").at(-1);
+      report(
+        "system-callback-isolation",
+        at,
+        `SwiftUI runs ${name}'s closure while it updates the view graph, which can be off the main thread, where a main-actor closure traps: ${ISOLATION_FIX}`,
+      );
     }
   });
 
@@ -673,7 +733,149 @@ function findAll(code, lineAt, config, { path, types }) {
   findSearchBindings(code, config, report);
   if (config.keyboardDismissHelper) findKeyboardDismissal(code, config, path, report);
   findConventionBreaks(phoneCode(code), report);
+  findStandardBreaks(code, config, path, report);
+  if (config.frequencyFiles !== undefined) findLiteralIntervals(code, config, path, report);
   return findings;
+}
+
+// ---- Platform standards: notifications, alert sound, Live Activities -------------------------------------------------
+
+const REMOVAL_CALL =
+  /(?<![\w])(removeDeliveredNotifications|removePendingNotificationRequests|removeAllDeliveredNotifications|removeAllPendingNotificationRequests)\s*\(/g;
+const CATEGORIES_SET = /(?<![\w])setNotificationCategories\s*\(/g;
+const CATEGORIES_READ = /(?<![\w])(?:getNotificationCategories|notificationCategories)\s*[({]/;
+const STALE_NIL = /(?<![\w])staleDate\s*:\s*nil\b/g;
+const ACTIVITY_SHOWN = /\.\s*(?:update|request)\s*\(/;
+const ACTIVITY_ENDED = /\.\s*end\s*\(/;
+const LOOPING = /(?<![\w])numberOfLoops\s*=\s*(?!0(?![\w.]))[-\w(]/g;
+const ALERT_FILE_NAME = /(?:alert|alarm|siren|notification|ringer)[^/]*$/i;
+const ALERT_CODE =
+  /\bimport\s+UserNotifications\b|\bUNUserNotificationCenter\b|\bUNNotification\w*\b/;
+const ALERT_AUDIO =
+  /(?<![\w])AVAudioEngine\s*\(|\bsetCategory\s*\(\s*(?:AVAudioSession\s*\.\s*Category\s*)?\.\s*playback\b/g;
+
+const isDeclaration = (code, at) => /\bfunc\s+$/.test(code.slice(Math.max(0, at - 16), at));
+const listed = (path, globs) => globs.some((glob) => matchesGlob(path, glob));
+
+/**
+ * Rules where the platform already owns the job. A cache or stale list must not wipe a live notification; the system,
+ * not the app, decides how loud an alert is; launch must not drop the categories another target registered; and a
+ * Live Activity needs a time after which the system marks it out of date.
+ */
+function findStandardBreaks(code, config, path, report) {
+  if (!listed(path, config.notificationRemovalFiles)) {
+    for (const match of code.matchAll(REMOVAL_CALL)) {
+      if (isDeclaration(code, match.index)) continue;
+      report(
+        "notification-removal-outside-guard",
+        match.index,
+        `${match[1]} outside the guarded removal path (notificationRemovalFiles): only the data's owner, read fresh, may take a notification away`,
+      );
+    }
+  }
+  if (!listed(path, config.notificationCategoryFiles)) {
+    for (const match of code.matchAll(CATEGORIES_SET)) {
+      if (isDeclaration(code, match.index)) continue;
+      if (CATEGORIES_READ.test(enclosingMember(code, match.index))) continue;
+      report(
+        "notification-categories-replace",
+        match.index,
+        "replaces every registered category, including those another target added: read notificationCategories() and merge",
+      );
+    }
+  }
+  for (const match of code.matchAll(STALE_NIL)) {
+    const member = enclosingMember(code, match.index);
+    if (ACTIVITY_ENDED.test(member) && !ACTIVITY_SHOWN.test(member)) continue;
+    report(
+      "live-activity-without-stale-date",
+      match.index,
+      "with no stale date the Lock Screen shows this as current for hours: set staleDate to when it stops being true",
+    );
+  }
+  if (listed(path, config.alertAudioAllowlist)) return;
+  for (const match of code.matchAll(LOOPING)) {
+    report(
+      "no-alert-audio-loop",
+      match.index,
+      "a looping player can ring with nothing on screen: let the notification's sound and interruption level do it",
+    );
+  }
+  if (!ALERT_FILE_NAME.test(path) && !ALERT_CODE.test(code)) return;
+  for (const match of code.matchAll(ALERT_AUDIO)) {
+    report(
+      "no-alert-audio-loop",
+      match.index,
+      "alert code playing its own audio ignores Focus and the ring switch: every sound comes with a notification",
+    );
+  }
+}
+
+const SETTINGS_FILE = /(?:^|\/)(?:project\.ya?ml|[^/]*Info\.plist)$/;
+
+/** `audio` in UIBackgroundModes: XcodeGen's project.yml, or an Info.plist. One finding per `audio` entry. */
+export function findBackgroundAudio(source) {
+  const lines = source.split("\n");
+  /** @type {Finding[]} */
+  const findings = [];
+  const flag = (index) => {
+    const around = lines.slice(Math.max(0, index - 2), index + 1).join("\n");
+    const allow = /\bapple-lint:\s*allow\s+no-alert-audio-loop\s*:\s*(.*?)\s*(?:-->)?\s*$/m.exec(
+      around,
+    );
+    if (allow && allow[1].length >= MIN_REASON) return;
+    findings.push({
+      rule: "no-alert-audio-loop",
+      line: index + 1,
+      message:
+        "the audio background mode keeps the app playing sound with nothing on screen: leave alert sound to notifications",
+    });
+  };
+  lines.forEach((line, index) => {
+    const yaml = /^(\s*)UIBackgroundModes\s*:\s*(.*)$/.exec(line);
+    if (yaml) {
+      const inline = /^\[([^\]]*)\]/.exec(yaml[2]);
+      if (inline) {
+        if (
+          inline[1].split(",").some((mode) => mode.trim().replace(/^["']|["']$/g, "") === "audio")
+        )
+          flag(index);
+        return;
+      }
+      for (let next = index + 1; next < lines.length; next += 1) {
+        const item = /^(\s*)-\s*["']?([\w-]+)["']?\s*(?:#.*)?$/.exec(lines[next]);
+        if (!item) {
+          if (/^\s*(?:#.*)?$/.test(lines[next])) continue;
+          break;
+        }
+        if (item[1].length < yaml[1].length) break;
+        if (item[2] === "audio") flag(next);
+      }
+    }
+    if (/<key>\s*UIBackgroundModes\s*<\/key>/.test(line)) {
+      for (let next = index + 1; next < lines.length; next += 1) {
+        if (/<string>\s*audio\s*<\/string>/.test(lines[next])) flag(next);
+        if (/<\/array>|<array\s*\/>/.test(lines[next])) break;
+      }
+    }
+  });
+  return findings;
+}
+
+/** project.yml and Info.plist files up to four folders down, outside build and hidden folders. */
+function settingsFiles(root, dir = "", depth = 0) {
+  if (depth > 4) return [];
+  return readdirSync(join(root, dir), { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => {
+      const path = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        return entry.name.startsWith(".") || BUILD_FOLDERS.has(entry.name)
+          ? []
+          : settingsFiles(root, path, depth + 1);
+      }
+      return entry.isFile() && SETTINGS_FILE.test(path) ? [path] : [];
+    });
 }
 
 /** .searchable(text:) must be bound to a local @State String or to a debounced query's raw text. */
@@ -1097,6 +1299,198 @@ function enclosingMember(code, offset) {
   return "";
 }
 
+// ---- Intervals ------------------------------------------------------------------------------------------------------
+
+/**
+ * A number in any form Swift writes one: `15`, `0.5`, `1e-3`, `250_000_000`, `0x10`, `0x1p-2`, `0o17`, `0b1010`. A
+ * literal is a number, or a product or quotient of numbers: `15 * 60`.
+ */
+const NUMBER = String.raw`(?:0x[\da-fA-F][\da-fA-F_]*(?:\.[\da-fA-F][\da-fA-F_]*)?(?:[pP][+-]?\d[\d_]*)?|0o[0-7][0-7_]*|0b[01][01_]*|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?)(?![\w.])`;
+const LITERAL = String.raw`${NUMBER}(?:\s*[*/]\s*${NUMBER})*`;
+/**
+ * The literal is the whole value: the argument, the sum or the statement ends after it. A next line that starts with a
+ * binary operator, `.member`, `as` or `is` carries the expression on, so the literal is only part of it.
+ */
+const ENDS = String.raw`(?=[ \t]*(?:[,)\]};]|\n(?![ \t\n]*(?:\.[A-Za-z_]|[-+*/%&|^<>=?!~.]+(?:[ \t\n]|$)|(?:as|is)\b))|$))`;
+const interval = (source) => new RegExp(source.replace("LITERAL", `(?<literal>${LITERAL})`), "dg");
+
+/** Intervals that need no look at the call around them. */
+const INTERVAL_SHAPES = [
+  // `x / .seconds(1)`, `x / (Duration.seconds(1))` and `x / Swift.Duration.seconds(1)` convert a Duration to a
+  // number; they set no interval.
+  {
+    what: "a Duration",
+    pattern: interval(
+      String.raw`(?<!\/[\s(]*(?:(?:Swift\s*\.\s*)?Duration\s*)?)\.\s*(?:seconds|milliseconds|microseconds|nanoseconds)\s*\(\s*LITERAL\s*\)`,
+    ),
+  },
+  {
+    what: "a sleep",
+    pattern: interval(String.raw`\bsleep\s*\(\s*nanoseconds\s*:\s*LITERAL${ENDS}`),
+  },
+  {
+    what: "a delay",
+    pattern: interval(
+      String.raw`\basyncAfter\s*\(\s*(?:deadline|wallDeadline)\s*:\s*(?:DispatchTime|DispatchWallTime)?\s*\.\s*now\s*\(\s*\)\s*\+\s*LITERAL${ENDS}`,
+    ),
+  },
+  {
+    what: "a timer's tolerance",
+    pattern: interval(String.raw`\.\s*tolerance\s*=\s*LITERAL${ENDS}`),
+  },
+  {
+    what: "a timeout",
+    pattern: interval(
+      String.raw`\btimeoutInterval(?:ForRequest|ForResource)?\s*(?::|=(?!=))\s*LITERAL${ENDS}`,
+    ),
+  },
+  {
+    what: "a stored interval",
+    pattern: interval(
+      String.raw`\b(?:let|var)\s+\w+\s*:\s*(?:TimeInterval|Duration)\s*=\s*LITERAL${ENDS}`,
+    ),
+  },
+];
+
+/** Paths that are not app code: tests and debug folders. */
+const NOT_APP_CODE = ["**/Tests/**", "**/*Tests/**", "**/*Tests.swift", "**/Debug/**"];
+
+/** The value of one Swift number: decimal, exponent, hexadecimal (with a `p` exponent), octal or binary. */
+const numberValue = (text) => {
+  const plain = text.replaceAll("_", "");
+  const hex = /^0x([\da-f]+)(?:\.([\da-f]+))?(?:p([+-]?\d+))?$/i.exec(plain);
+  if (!hex) return Number(plain);
+  const fraction = hex[2] ? Number.parseInt(hex[2], 16) / 16 ** hex[2].length : 0;
+  return (Number.parseInt(hex[1], 16) + fraction) * 2 ** Number(hex[3] ?? 0);
+};
+
+const isZero = (literal) => {
+  const [first, ...rest] = literal.split(/\s*([*/])\s*/);
+  let value = numberValue(first);
+  for (let i = 0; i < rest.length; i += 2)
+    value = rest[i] === "*" ? value * numberValue(rest[i + 1]) : value / numberValue(rest[i + 1]);
+  return value === 0;
+};
+
+/**
+ * Whether an `#if` condition holds only in debug builds. Only a plain one counts: `DEBUG`, or an `&&` chain of names
+ * that has `DEBUG` in it. A condition with `(`, `)`, `!` or `||` is not sure, so its branch is checked.
+ */
+const debugOnly = (condition) => {
+  const plain = condition.replace(/\s+/g, "");
+  const names = plain.split("&&");
+  return !/[()!|]/.test(plain) && names.every(Boolean) && names.includes("DEBUG");
+};
+/** `!DEBUG` and nothing else: the branches after it run only in debug builds. */
+const releaseOnly = (condition) => condition.replace(/\s+/g, "") === "!DEBUG";
+
+/**
+ * `code` with what only debug builds compile blanked: a branch whose condition is debug-only, and every branch after
+ * an `#if !DEBUG` or `#elseif !DEBUG`. Every other branch is checked.
+ */
+function withoutDebugBranches(code) {
+  /** @type {{ blank: boolean, restDebug: boolean }[]} `restDebug`: the later branches run only in debug builds */
+  const open = [];
+  return code
+    .split("\n")
+    .map((line) => {
+      const directive = /^\s*#(if|elseif|else|endif)\b(.*)$/.exec(line);
+      if (!directive) return open.some(({ blank }) => blank) ? " ".repeat(line.length) : line;
+      const [, kind, condition] = directive;
+      const branch = open.at(-1);
+      if (kind === "endif") open.pop();
+      else if (kind === "if")
+        open.push({ blank: debugOnly(condition), restDebug: releaseOnly(condition) });
+      else if (branch) {
+        branch.blank = branch.restDebug || (kind === "elseif" && debugOnly(condition));
+        if (kind === "elseif" && releaseOnly(condition)) branch.restDebug = true;
+      }
+      return line;
+    })
+    .join("\n");
+}
+
+/** `code` with the bodies of `#Preview { … }` and of `PreviewProvider` types blanked. */
+function withoutPreviews(code) {
+  let out = code;
+  const previews = [
+    ...[...code.matchAll(/#Preview\b/g)].map((match) => {
+      let at = skipSpace(code, match.index + match[0].length);
+      if (code[at] === "(") at = skipSpace(code, closing(code, at) + 1);
+      return { from: match.index, at };
+    }),
+    ...[
+      ...code.matchAll(
+        /\b(?:struct|enum|class|extension)\s+[\w.]+\s*(?:<[^{>]*>\s*)?:[^{]*\bPreviewProvider\b[^{]*\{/g,
+      ),
+    ].map((match) => ({ from: match.index, at: match.index + match[0].length - 1 })),
+  ];
+  for (const { from, at } of previews) {
+    if (code[at] !== "{") continue;
+    const end = closing(code, at);
+    const stop = end < 0 ? code.length : end + 1;
+    out = out.slice(0, from) + code.slice(from, stop).replace(/[^\n]/g, " ") + out.slice(stop);
+  }
+  return out;
+}
+
+/**
+ * Intervals written as numbers outside the repo's frequency files (`frequencyFiles`): a poll's sleep, a retry's wait,
+ * a timer, a timeout, a timeline's refresh. Kept in those files, the app's rates can be read in one place, and a new
+ * loop cannot add one unseen. A zero is a start value, not an interval.
+ */
+function findLiteralIntervals(blanked, config, path, report) {
+  if (listed(path, config.frequencyFiles) || listed(path, NOT_APP_CODE)) return;
+  const code = withoutPreviews(withoutDebugBranches(blanked));
+  const reported = new Set();
+  const flag = (what, at, literal) => {
+    if (isZero(literal) || reported.has(at)) return;
+    reported.add(at);
+    report(
+      "literal-interval",
+      at,
+      `${what} written as ${literal.replace(/\s+/g, " ")}: name it in the frequency files (frequencyFiles), so the app's intervals stay in one table`,
+    );
+  };
+  for (const { what, pattern } of INTERVAL_SHAPES) {
+    for (const match of code.matchAll(pattern)) {
+      flag(what, match.indices.groups.literal[0], match.groups.literal);
+    }
+  }
+  /** A labelled argument of the call whose "(" ends `match`, written as a number. */
+  const argument = (what, match, labels) => {
+    const open = match.index + match[0].length - 1;
+    const args = topLevelArguments(code, open);
+    const label = interval(String.raw`(?:^|,)\s*(?:${labels})\s*:\s*LITERAL\s*(?=,|$)`);
+    for (const found of args.matchAll(label))
+      flag(what, open + 1 + found.indices.groups.literal[0], found.groups.literal);
+  };
+  for (const match of code.matchAll(
+    /(?<![\w.])Timer\s*(?:\.\s*(?:scheduledTimer|publish)\s*)?\(/g,
+  )) {
+    argument("a timer", match, "timeInterval|withTimeInterval|every|interval");
+  }
+  for (const match of code.matchAll(/(?:\.\s*periodic|\bPeriodicTimelineSchedule)\s*\(/g)) {
+    argument("a timeline's period", match, "by");
+  }
+  if (config.intervalSchedules.length > 0) {
+    const schedules = new RegExp(
+      `(?<![\\w.])(?:${config.intervalSchedules.map(escapeRegExp).join("|")})\\s*\\(`,
+      "g",
+    );
+    for (const match of code.matchAll(schedules)) argument("a schedule", match, "interval");
+  }
+  // A widget's or complication's next refresh: `.after(entry.date.addingTimeInterval(900))`.
+  for (const match of code.matchAll(/\.\s*after\s*\(/g)) {
+    const open = match.index + match[0].length - 1;
+    const close = closing(code, open);
+    const args = code.slice(open + 1, close < 0 ? code.length : close);
+    const pattern = interval(String.raw`\baddingTimeInterval\s*\(\s*LITERAL\s*\)`);
+    for (const found of args.matchAll(pattern))
+      flag("a refresh", open + 1 + found.indices.groups.literal[0], found.groups.literal);
+  }
+}
+
 // ---- Opt-outs -------------------------------------------------------------------------------------------------------
 
 /** Reads the apple-lint comments of a file: which rules each line allows, and the comments that say nothing. */
@@ -1182,6 +1576,11 @@ export function checkSource(path, source, options = {}, types) {
  * @property {string[]} keyboardDismissHelperFiles
  * @property {string[]} keyboardInputViews
  * @property {string[]} [keyboardInputContainers]
+ * @property {string[]} notificationRemovalFiles
+ * @property {string[]} notificationCategoryFiles
+ * @property {string[]} alertAudioAllowlist
+ * @property {string[]} [frequencyFiles]
+ * @property {string[]} intervalSchedules
  * @property {Record<string, { disabled?: boolean, exclude?: string[], severity?: string, reason?: string }>} ruleOverrides
  */
 
@@ -1196,6 +1595,10 @@ const DEFAULTS = {
   debouncedSearch: [],
   keyboardDismissHelperFiles: [],
   keyboardInputViews: [],
+  notificationRemovalFiles: [],
+  notificationCategoryFiles: [],
+  alertAudioAllowlist: [],
+  intervalSchedules: [],
   ruleOverrides: {},
 };
 const KEYS = new Set([
@@ -1204,6 +1607,7 @@ const KEYS = new Set([
   "sha256",
   "keyboardDismissHelper",
   "keyboardInputContainers",
+  "frequencyFiles",
 ]);
 
 export class ConfigError extends Error {}
@@ -1231,11 +1635,16 @@ export function parseConfig(raw) {
     "widgetAllowlist",
     "keyboardDismissHelperFiles",
     "keyboardInputViews",
+    "notificationRemovalFiles",
+    "notificationCategoryFiles",
+    "alertAudioAllowlist",
+    "intervalSchedules",
   ]) {
     if (!strings(config[key])) problems.push(`"${key}" must be a list of strings`);
   }
-  if (config.keyboardInputContainers !== undefined && !strings(config.keyboardInputContainers)) {
-    problems.push('"keyboardInputContainers" must be a list of strings');
+  for (const key of ["keyboardInputContainers", "frequencyFiles"]) {
+    if (config[key] !== undefined && !strings(config[key]))
+      problems.push(`"${key}" must be a list of strings`);
   }
   const listOf = (key, fields) => {
     const list = config[key];
@@ -1328,8 +1737,22 @@ export function checkRepo(root, config) {
   const types = collectTypes(files.map(({ source }) => blankCommentsAndStrings(source)));
   const errors = [];
   const warnings = [];
-  for (const { path, source } of files) {
-    for (const finding of checkSource(path, source, config, types)) {
+  const settings = settingsFiles(root)
+    .filter((path) => !config.exclude.some((entry) => matchesGlob(path, entry.path)))
+    .filter((path) => !listed(path, config.alertAudioAllowlist))
+    .map((path) => ({
+      path,
+      findings: findBackgroundAudio(readFileSync(join(root, path), "utf8")),
+    }));
+  const checked = [
+    ...files.map(({ path, source }) => ({
+      path,
+      findings: checkSource(path, source, config, types),
+    })),
+    ...settings,
+  ];
+  for (const { path, findings } of checked) {
+    for (const finding of findings) {
       const override = config.ruleOverrides[finding.rule];
       if (override?.disabled || override?.exclude?.some((glob) => matchesGlob(path, glob)))
         continue;

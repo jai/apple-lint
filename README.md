@@ -1,7 +1,9 @@
 # apple-lint
 
 Static checks for Swift and SwiftUI code: main-thread stalls, idle wake-ups, Swift 6 isolation traps, keyboard
-dismissal, broken iOS conventions, and tests that cannot retry. This repo is a published copy. Each `vX.Y.Z` tag is one release and never moves.
+dismissal, broken iOS conventions, platform jobs done by hand (notifications, alert sound, Live Activities), intervals
+spread over the code, and tests that cannot retry. This repo is a published copy. Each `vX.Y.Z` tag is one release and
+never moves.
 
 ## What is here
 
@@ -17,21 +19,45 @@ dismissal, broken iOS conventions, and tests that cannot retry. This repo is a p
 
 ## Rules
 
-| Rule                              | Flags                                                                                          |
-| --------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `no-main-thread-sqlite`           | SQLite's C API in a View or `@MainActor` scope                                                 |
-| `no-main-thread-sync-io`          | Synchronous file, process or network calls in a View or `@MainActor` scope                     |
-| `no-main-thread-heavy-call`       | Calls your repo lists in `heavyCalls`, in a View or `@MainActor` scope                         |
-| `no-blocking-wait`                | `Thread.sleep`, semaphores, `DispatchQueue.main.sync`, run-loop spinning, `waitUntilExit()`    |
-| `no-raw-searchable-model-binding` | `.searchable(text:)` bound to anything but a local `@State` String or a debounced query        |
-| `no-live-relative-timer-text`     | `Text` with `.relative`, `.timer` or `timerInterval:` outside widgets: it redraws every second |
-| `no-raw-timeline-view`            | `TimelineView(.everyMinute)` and `.periodic`, which tick while the view is hidden              |
-| `no-view-timer`                   | `Timer.publish` and `Timer.scheduledTimer` in a SwiftUI view                                   |
-| `no-per-frame-keyboard-observer`  | Keyboard frame-change notifications in a view                                                  |
-| `raw-keyboard-dismissal`          | Keyboard dismissal that does not go through your shared helper                                 |
-| `missing-keyboard-dismissal`      | A scrollable container that can hold text input without that helper (opt in)                   |
-| `no-floating-keyboard-toolbar`    | Keyboard toolbars and input accessory views                                                    |
-| `system-callback-isolation`       | A main-actor closure or delegate method that the system calls off the main thread              |
+| Rule                              | Flags                                                                                                                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `no-main-thread-sqlite`           | SQLite's C API in a View or `@MainActor` scope                                                                                                                                                                                                                      |
+| `no-main-thread-sync-io`          | Synchronous file, process or network calls in a View or `@MainActor` scope                                                                                                                                                                                          |
+| `no-main-thread-heavy-call`       | Calls your repo lists in `heavyCalls`, in a View or `@MainActor` scope                                                                                                                                                                                              |
+| `no-blocking-wait`                | `Thread.sleep`, semaphores, `DispatchQueue.main.sync`, run-loop spinning, `waitUntilExit()`                                                                                                                                                                         |
+| `no-raw-searchable-model-binding` | `.searchable(text:)` bound to anything but a local `@State` String or a debounced query                                                                                                                                                                             |
+| `no-live-relative-timer-text`     | `Text` with `.relative`, `.timer` or `timerInterval:` outside widgets: it redraws every second                                                                                                                                                                      |
+| `no-raw-timeline-view`            | `TimelineView(.everyMinute)` and `.periodic`, which tick while the view is hidden                                                                                                                                                                                   |
+| `no-view-timer`                   | `Timer.publish` and `Timer.scheduledTimer` in a SwiftUI view                                                                                                                                                                                                        |
+| `no-per-frame-keyboard-observer`  | Keyboard frame-change notifications in a view                                                                                                                                                                                                                       |
+| `raw-keyboard-dismissal`          | Keyboard dismissal that does not go through your shared helper                                                                                                                                                                                                      |
+| `missing-keyboard-dismissal`      | A scrollable container that can hold text input without that helper (opt in)                                                                                                                                                                                        |
+| `no-floating-keyboard-toolbar`    | Keyboard toolbars and input accessory views                                                                                                                                                                                                                         |
+| `system-callback-isolation`       | A main-actor closure or delegate method that the system calls off the main thread, SwiftUI view-graph closures (`transaction`, `transformEnvironment`, `transformPreference`, the `onScrollGeometryChange` transform, the `containerRelativeFrame` length) included |
+
+These guard what the platform already owns. A cache or stale list must not take a live notification away, the system
+decides how loud an alert is, and a Live Activity says when it stops being current:
+
+| Rule                                 | Flags                                                                                                                                           |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `notification-removal-outside-guard` | `removeDeliveredNotifications`, `removePendingNotificationRequests` and the `removeAll…` calls outside `notificationRemovalFiles`               |
+| `notification-categories-replace`    | `setNotificationCategories` in a function that does not read `notificationCategories()` first, outside `notificationCategoryFiles`              |
+| `live-activity-without-stale-date`   | `staleDate: nil` in content an activity shows (`request`, `update`); content only passed to `end` is left alone                                 |
+| `no-alert-audio-loop`                | A looping `AVAudioPlayer`; `.playback` sessions and `AVAudioEngine` in alert code; `audio` in `UIBackgroundModes` (`project.yml`, `Info.plist`) |
+
+"Alert code" is a file named for alerts, alarms, sirens, ringers or notifications, or one that uses UserNotifications.
+
+This one keeps an app's intervals in one table, so its network and wake-up rates can be read in one place and a new
+loop cannot add one unseen. It is on when `.apple-lint.json` has `frequencyFiles`:
+
+| Rule               | Flags                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `literal-interval` | An interval written as a number outside `frequencyFiles`: `.seconds(15)` and the other `Duration` units, `sleep(nanoseconds:)`, `asyncAfter(deadline: .now() + 2)`, a `Timer`'s interval and `tolerance`, `timeoutInterval`, a `.periodic` timeline and your `intervalSchedules`, `.after(date.addingTimeInterval(900))`, and a stored `TimeInterval` or `Duration` |
+
+A number is any Swift number (`15`, `1e-3`, `0x10`) or a product of them (`15 * 60`). A name, a zero and a unit
+conversion (`elapsed / .seconds(1)`) are not flagged, nor are tests, `Debug` folders, `#if DEBUG` branches, `#Preview`
+blocks and `PreviewProvider` types. The linter reads text: a number passed through a helper of your own, or an `Int` of
+seconds, is not seen.
 
 These warn and do not fail, unless `ruleOverrides` sets `"severity": "error"`. [IOS_CONVENTIONS.md](IOS_CONVENTIONS.md)
 has the reason for each:
@@ -86,6 +112,11 @@ The linter fails when these places name different versions.
 | `keyboardDismissHelperFiles` | The files that implement it                                                                                                |
 | `keyboardInputContainers`    | Turns on `missing-keyboard-dismissal`. Your own scrollable containers beside `List`, `Form` and `ScrollView`; may be empty |
 | `keyboardInputViews`         | Your own views that take text input                                                                                        |
+| `notificationRemovalFiles`   | The files of your one guarded removal path: the only place that may remove notifications                                   |
+| `notificationCategoryFiles`  | Files that may set the notification categories without merging                                                             |
+| `alertAudioAllowlist`        | Files where `no-alert-audio-loop` does not apply, `project.yml` and `Info.plist` included                                  |
+| `frequencyFiles`             | Turns on `literal-interval`. The files that may hold interval numbers: your interval tables; may be empty                  |
+| `intervalSchedules`          | Your own timeline schedules, whose `interval:` argument `literal-interval` checks                                          |
 | `ruleOverrides`              | By rule: `disabled`, `exclude` (paths) or `severity` (`"warn"` or `"error"`), each with a `reason`                         |
 
 ## Exceptions
