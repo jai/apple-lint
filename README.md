@@ -34,6 +34,7 @@ never moves.
 | `missing-keyboard-dismissal`      | A scrollable container that can hold text input without that helper (opt in)                                                                                                                                                                                        |
 | `no-floating-keyboard-toolbar`    | Keyboard toolbars and input accessory views                                                                                                                                                                                                                         |
 | `system-callback-isolation`       | A main-actor closure or delegate method that the system calls off the main thread, SwiftUI view-graph closures (`transaction`, `transformEnvironment`, `transformPreference`, the `onScrollGeometryChange` transform, the `containerRelativeFrame` length) included |
+| `no-display-name-key`             | A `title`, `name` or `label` used as a `ForEach` ID, dictionary key or grouping key. Use a stable source ID, or add an allow comment for intentional name-based grouping.                                                                                           |
 
 These guard what the platform already owns. A cache or stale list must not take a live notification away, the system
 decides how loud an alert is, and a Live Activity says when it stops being current:

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 /** Set to the release tag when the pack is published. */
-export const VERSION = "v1.2.0";
+export const VERSION = "v1.3.0";
 export const CONFIG_FILE = ".apple-lint.json";
 export const BASELINE_FILE = "apple-lint-baseline.json";
 const MIN_REASON = 5;
@@ -46,6 +46,7 @@ export const RULES = {
     "a navigation path emptied when a screen appears or leaves, or when the tab changes",
   "no-screen-identity-reset":
     "a screen given a new UUID() as its id, which throws away its stack, scroll position and drafts",
+  "no-display-name-key": "a title, name or label used as a ForEach ID or as a dictionary key",
   "tab-without-own-navigation-state":
     "a tab whose navigation stack is shared, has no path, or goes away with the tab",
   "refreshable-without-await": "a pull to refresh that ends before its work does",
@@ -243,6 +244,120 @@ function topLevelArguments(text, open) {
     if (")]}".includes(ch)) depth -= 1;
   }
   return out;
+}
+
+// ---- Stable identity ------------------------------------------------------------------------------------------------
+
+const DISPLAY_KEY_PATH = /^\\\w*(?:\s*\.\s*\w+)*\s*\.\s*(?:title|name|label)$/;
+const DISPLAY_MEMBER =
+  /^(?:\$\d+|[a-z_]\w*)(?:[?!]?\s*\.\s*\w+)*[?!]?\s*\.\s*(?:title|name|label)(?:\s*\.\s*(?:lowercased|uppercased|trimmingCharacters|folding)\([^)]*\))*$/;
+
+function argumentAt(code, open, top, from) {
+  const comma = top.indexOf(",", from);
+  return code.slice(open + 1 + from, open + 1 + (comma < 0 ? top.length : comma)).trim();
+}
+
+function labelledArgument(code, open, top, label) {
+  const match = new RegExp("(?:^|,)\\s*" + label + "\\s*:\\s*").exec(top);
+  if (!match) return "";
+  // The blanks after the colon can include the whole expression, such as an inline closure.
+  return argumentAt(code, open, top, match.index + match[0].indexOf(":") + 1);
+}
+
+function closureResult(code, open) {
+  if (code[open] !== "{") return "";
+  const end = closing(code, open);
+  if (end < 0) return "";
+  const body = code
+    .slice(open + 1, end)
+    .trim()
+    .replace(/^[^{}\n;]*?\bin\s+/, "");
+  const surface = topLevelArguments("{" + body + "}", 0);
+  const explicitReturn = [...surface.matchAll(/(?:^|[;\n])\s*return\b/g)].at(-1);
+  return explicitReturn ? body.slice(explicitReturn.index + explicitReturn[0].length).trim() : body;
+}
+
+function tupleUsesDisplayKey(expression, open) {
+  const top = topLevelArguments(expression, open);
+  return (
+    top.includes(",") &&
+    DISPLAY_MEMBER.test(argumentAt(expression, open, top, 0).replace(/^\w+\s*:\s*/, ""))
+  );
+}
+
+function lastMapResult(expression) {
+  const outer = topLevelArguments("(" + expression + ")", 0);
+  const map = [...outer.matchAll(/\.\s*(?:map|compactMap|flatMap)\b/g)].at(-1);
+  if (!map) return "";
+  const open = skipSpace(expression, map.index + map[0].length);
+  if (expression[open] !== "(") return closureResult(expression, open);
+  const arg = argumentAt(expression, open, topLevelArguments(expression, open), 0);
+  return arg.startsWith("{") ? closureResult(arg, 0) : arg;
+}
+
+function pairsUseDisplayKey(expression) {
+  const zip = /^zip\s*\(/.exec(expression);
+  if (zip) {
+    const open = zip[0].length - 1;
+    const keys = lastMapResult(
+      argumentAt(expression, open, topLevelArguments(expression, open), 0),
+    );
+    return DISPLAY_KEY_PATH.test(keys) || DISPLAY_MEMBER.test(keys);
+  }
+  if (expression.startsWith("[")) {
+    const elements = topLevelArguments(expression, 0);
+    for (const delimiter of elements.matchAll(/^|,/g)) {
+      const open = skipSpace(expression, delimiter.index + delimiter[0].length + 1);
+      if (expression[open] === "(" && tupleUsesDisplayKey(expression, open)) return true;
+    }
+  }
+  const result = lastMapResult(expression);
+  if (result.startsWith("(")) return tupleUsesDisplayKey(result, 0);
+  return result !== "" && pairsUseDisplayKey(result);
+}
+
+function findDisplayNameKeys(code, report) {
+  const flag = (at) =>
+    report(
+      "no-display-name-key",
+      at,
+      "titles, names and labels can change or repeat: use a stable source ID",
+    );
+  for (const call of code.matchAll(/\bForEach\s*\(/g)) {
+    const open = call.index + call[0].length - 1;
+    if (DISPLAY_KEY_PATH.test(labelledArgument(code, open, topLevelArguments(code, open), "id")))
+      flag(call.index);
+  }
+  for (const call of code.matchAll(
+    /\bDictionary(?:\s*<(?:[^<>{}\n]|<[^<>{}\n]*>)+>)?\s*\(|\]\s*\(/g,
+  )) {
+    const open = call.index + call[0].length - 1;
+    const top = topLevelArguments(code, open);
+    const start = call[0].startsWith("]") ? opening(code, call.index) : call.index;
+    if (start < 0 || (call[0].startsWith("]") && !topLevelArguments(code, start).includes(":")))
+      continue;
+    if (/^\s*grouping\s*:/.test(top)) {
+      const by = labelledArgument(code, open, top, "by");
+      const key = by.startsWith("{")
+        ? closureResult(by, 0)
+        : by || closureResult(code, skipSpace(code, closing(code, open) + 1));
+      if (DISPLAY_KEY_PATH.test(key) || DISPLAY_MEMBER.test(key)) flag(start);
+    } else if (
+      pairsUseDisplayKey(
+        labelledArgument(code, open, top, "uniqueKeysWithValues") || argumentAt(code, open, top, 0),
+      )
+    ) {
+      flag(start);
+    }
+  }
+  for (const key of code.matchAll(
+    /\[\s*([^\[\],:\n]+?)\s*(?:\]\s*(?:=(?!=)|[+-]=)|,\s*default\s*:)/g,
+  )) {
+    if (DISPLAY_MEMBER.test(key[1].trim())) flag(key.index + key[0].indexOf(key[1]));
+  }
+  for (const key of code.matchAll(/[\[,]\s*([^\[\],:\n]+?)\s*:/g)) {
+    if (DISPLAY_MEMBER.test(key[1].trim())) flag(key.index + key[0].indexOf(key[1]));
+  }
 }
 
 // ---- Scopes ---------------------------------------------------------------------------------------------------------
@@ -636,6 +751,7 @@ function findAll(code, lineAt, config, { path, types }) {
   /** @type {Finding[]} */
   const findings = [];
   const report = (rule, offset, message) => findings.push({ rule, line: lineAt(offset), message });
+  findDisplayNameKeys(code, report);
   const inViewDir = config.viewDirs.some((dir) =>
     path.startsWith(dir.endsWith("/") ? dir : `${dir}/`),
   );
