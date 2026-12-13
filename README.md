@@ -60,6 +60,17 @@ conversion (`elapsed / .seconds(1)`) are not flagged, nor are tests, `Debug` fol
 blocks and `PreviewProvider` types. The linter reads text: a number passed through a helper of your own, or an `Int` of
 seconds, is not seen.
 
+These guard UI test suites (`*UITests`, `*E2ETests`, and folders listed in `uiTestRoots`) against slow sleeps, repeated app launches, late skips, success-path screenshots, unbounded waits, and enabled animations:
+
+| Rule                            | Flags                                                                                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `ui-test-no-fixed-sleep`        | `Thread.sleep`, `sleep(`, `usleep(`, `nanosleep(`, `Task.sleep`, and `RunLoop.current.run(` in UI tests                  |
+| `ui-test-no-multi-launch`       | `.launch(` inside `for`/`while`/`repeat` loops, or launching more than once in a single `func test...()`                 |
+| `ui-test-skip-before-launch`    | `XCTSkip`, `XCTSkipIf`, or `XCTSkipUnless` called after a launch in the same test function                               |
+| `ui-test-no-success-screenshot` | `XCTAttachment(screenshot:)` or `keepScreenshot(...)` in UI tests outside allowlisted visual-regression capture          |
+| `ui-test-bounded-wait`          | `waitForExistence`/`XCTWaiter.wait` timeout or wait limit constant over 20s, or `appears()`/`waitForExistence` in a loop |
+| `ui-test-no-animates-true`      | `animates: true` in UI tests without an explicit allow comment                                                           |
+
 These warn and do not fail, unless `ruleOverrides` sets `"severity": "error"`. [IOS_CONVENTIONS.md](IOS_CONVENTIONS.md)
 has the reason for each:
 
@@ -104,6 +115,7 @@ The linter fails when these places name different versions.
 | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `version`, `sha256`          | The pinned release                                                                                                         |
 | `roots`                      | Source folders to check                                                                                                    |
+| `uiTestRoots`                | UI test folders checked only by the `ui-test-*` rules (paths matching `*UITests/` or `*E2ETests/` also opt in)             |
 | `exclude`                    | Paths to skip: `[{ "path": "**/Debug/**", "reason": "..." }]`                                                              |
 | `viewDirs`                   | Folders where code counts as main-actor code unless it says otherwise                                                      |
 | `widgetAllowlist`            | Paths where `no-live-relative-timer-text` does not apply: the system draws widgets itself                                  |

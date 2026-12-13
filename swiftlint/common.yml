@@ -19,6 +19,27 @@ custom_rules:
     excluded_match_kinds: [comment, doccomment, string]
     message: "An async setUp or tearDown ends the test process at the first failure, so retries never run: override setUpWithError() or tearDownWithError()."
     severity: error
+  ui_test_no_fixed_sleep:
+    name: UI tests do not sleep
+    included: '/\w*(?:UITests|UITestSupport|E2ETests)/.*\.swift$'
+    regex: '\b(?:Thread|Task)\.sleep\b|\b(?:usleep|nanosleep)\s*\(|\bRunLoop\.(?:current|main)\.run\s*\('
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Do not use fixed sleeps or RunLoop spinning in UI tests: wait on an observable UI element or state transition."
+    severity: error
+  ui_test_no_animates_true:
+    name: UI tests keep animations disabled
+    included: '/\w*(?:UITests|UITestSupport|E2ETests)/.*\.swift$'
+    regex: '\banimates\s*:\s*true\b'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "Keep animations disabled in UI tests unless testing motion explicitly."
+    severity: error
+  ui_test_no_unbounded_wait:
+    name: UI test waits stay within 20 seconds
+    included: '/\w*(?:UITests|UITestSupport|E2ETests)/.*\.swift$'
+    regex: '\bwaitFor(?:Non)?Existence\s*\(\s*timeout\s*:\s*(?:20\.[1-9]\d*|2[1-9](?:\.\d+)?|[3-9]\d(?:\.\d+)?|\d{3,}(?:\.\d+)?)\b'
+    excluded_match_kinds: [comment, doccomment, string]
+    message: "UI test waits must not exceed 20 seconds."
+    severity: error
   unit_test_no_io:
     name: Unit tests do no I/O
     included: '/(?:Unit|\w+UnitTests)/.*\.swift$'

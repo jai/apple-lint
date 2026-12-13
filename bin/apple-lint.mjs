@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 /** Set to the release tag when the pack is published. */
-export const VERSION = "v1.3.0";
+export const VERSION = "v1.4.0";
 export const CONFIG_FILE = ".apple-lint.json";
 export const BASELINE_FILE = "apple-lint-baseline.json";
 const MIN_REASON = 5;
@@ -64,6 +64,17 @@ export const RULES = {
     "Live Activity content with no stale date, so the Lock Screen keeps showing it as current",
   "literal-interval":
     "a network, refresh or wake-up interval written as a number outside the repo's frequency files",
+  "ui-test-no-fixed-sleep":
+    "fixed sleeps or run-loop spinning (Thread.sleep, sleep, usleep, Task.sleep, RunLoop.current.run) in UI tests",
+  "ui-test-no-multi-launch":
+    "launching the app inside a loop or more than once in a single UI test",
+  "ui-test-skip-before-launch":
+    "XCTSkip / XCTSkipIf / XCTSkipUnless called after launching the app in the same UI test",
+  "ui-test-no-success-screenshot":
+    "XCTAttachment(screenshot:) or keepScreenshot in UI tests outside allowlisted visual capture",
+  "ui-test-bounded-wait":
+    "UI test wait timeout or limit constant over 20s, or waitForExistence/appears() inside a loop",
+  "ui-test-no-animates-true": "animates: true in UI tests without an explicit allowlist reason",
   "invalid-opt-out": "an apple-lint comment without a known rule and a reason",
 };
 
@@ -751,6 +762,10 @@ function findAll(code, lineAt, config, { path, types }) {
   /** @type {Finding[]} */
   const findings = [];
   const report = (rule, offset, message) => findings.push({ rule, line: lineAt(offset), message });
+  if (isUITestPath(path, config)) {
+    findUITestBreaks(code, report);
+    return findings;
+  }
   findDisplayNameKeys(code, report);
   const inViewDir = config.viewDirs.some((dir) =>
     path.startsWith(dir.endsWith("/") ? dir : `${dir}/`),
@@ -1480,13 +1495,15 @@ const numberValue = (text) => {
   return (Number.parseInt(hex[1], 16) + fraction) * 2 ** Number(hex[3] ?? 0);
 };
 
-const isZero = (literal) => {
+const literalValue = (literal) => {
   const [first, ...rest] = literal.split(/\s*([*/])\s*/);
   let value = numberValue(first);
   for (let i = 0; i < rest.length; i += 2)
     value = rest[i] === "*" ? value * numberValue(rest[i + 1]) : value / numberValue(rest[i + 1]);
-  return value === 0;
+  return value;
 };
+
+const isZero = (literal) => literalValue(literal) === 0;
 
 /**
  * Whether an `#if` condition holds only in debug builds. Only a plain one counts: `DEBUG`, or an `&&` chain of names
@@ -1607,6 +1624,240 @@ function findLiteralIntervals(blanked, config, path, report) {
   }
 }
 
+// ---- UI tests -------------------------------------------------------------------------------------------------------
+
+const UI_TEST_PATH = /(?:^|\/)\w*(?:UITests|E2ETests)\//;
+const UI_TEST_MAX_WAIT_SECONDS = 20;
+const UI_LOOP_HEADER = /^(?:(?:\w+\s*:\s*)?(?:for|while|repeat))(?:\s|$)/;
+const UI_FIXED_SLEEP =
+  /\b(?:Thread|Task)\s*\.\s*sleep\s*\(|\bRunLoop\s*\.\s*(?:current|main)\s*\.\s*run\s*\(|(?<![.\w]|\bfunc\s)(?:(?:Darwin|Glibc)\.)?(?:usleep|nanosleep|sleep)\s*\(/g;
+const UI_DIRECT_LAUNCH = /\.\s*launch\s*\(/g;
+const UI_SKIP_CALL = /\bXCTSkip(?:If|Unless)?\s*\(/g;
+const UI_SCREENSHOT_ATTACHMENT = /\bXCTAttachment\s*\(\s*screenshot\s*:/g;
+const UI_KEEP_SCREENSHOT = /(?<![\w])keepScreenshot\s*\(/g;
+const UI_ANIMATES_TRUE = /\banimates\s*:\s*true\b/g;
+const UI_TIMEOUT_CALL = /\b(?:waitFor(?:Non)?Existence|XCTWaiter\s*\.\s*wait)\s*\(/g;
+const UI_LOOP_WAIT_CALL = /\.\s*(?:appears|disappears|waitFor(?:Non)?Existence)\s*\(/g;
+const UI_WAIT_CONSTANT = new RegExp(
+  String.raw`\b(?:let|var)\s+(\w+)\s*(?::\s*([\w.]+)\s*)?=\s*(?<literal>${LITERAL})${ENDS}`,
+  "dg",
+);
+const FULL_LITERAL = new RegExp(`^${LITERAL}$`);
+
+function isUITestPath(path, config) {
+  return (
+    UI_TEST_PATH.test(path) ||
+    config.uiTestRoots.some((dir) => path.startsWith(dir.endsWith("/") ? dir : `${dir}/`))
+  );
+}
+
+/**
+ * Structural checks for UI test suites (`*UITests` / `*E2ETests` or `uiTestRoots`): bans fixed sleeps,
+ * multi-launch tests and looped launches, XCTSkip after launch, success-path screenshots, unbounded waits
+ * (>20s or waits inside loops), and `animates: true`.
+ */
+function findUITestBreaks(code, report) {
+  const blocks = braceTree(code);
+  const funcBlocks = [];
+  const typeBlocks = [];
+  for (const block of blocks) {
+    const trimmed = block.statement.trim();
+    block.isLoop = UI_LOOP_HEADER.test(trimmed);
+    const member = MEMBER_DECLARATION.exec(block.statement);
+    if (
+      member &&
+      member[2] === "func" &&
+      !/(?:^|[^=!<>])=(?![=>])/.test(member[3].replace(/\([\s\S]*\)/, ""))
+    ) {
+      const name = /^\s*(\w+)/.exec(member[3])?.[1];
+      if (name) {
+        block.funcName = name;
+        funcBlocks.push(block);
+      }
+    }
+    const type = TYPE_DECLARATION.exec(block.statement);
+    if (type) {
+      block.typeName = type[3].split(".").at(-1);
+      typeBlocks.push(block);
+    }
+  }
+
+  const enclosingBlocks = (offset) => blocks.filter(({ at, end }) => at < offset && offset < end);
+  const enclosingFunc = (offset) => {
+    let inner;
+    for (const fn of funcBlocks) {
+      if (fn.at < offset && offset < fn.end) inner = fn;
+    }
+    return inner;
+  };
+  const enclosingType = (offset) => {
+    let inner;
+    for (const t of typeBlocks) {
+      if (t.at < offset && offset < t.end) inner = t;
+    }
+    return inner;
+  };
+  const inLoopWithinFunc = (offset) => {
+    const fn = enclosingFunc(offset);
+    return enclosingBlocks(offset).some(
+      (block) => block.isLoop && (!fn || (block.at > fn.at && block.end < fn.end)),
+    );
+  };
+
+  // 1. ui-test-no-fixed-sleep
+  for (const match of code.matchAll(UI_FIXED_SLEEP)) {
+    if (isDeclaration(code, match.index)) continue;
+    report(
+      "ui-test-no-fixed-sleep",
+      match.index,
+      "do not use fixed sleeps or RunLoop spinning in UI tests: wait on an observable UI element or state transition",
+    );
+  }
+
+  // 2 & 3. ui-test-no-multi-launch & ui-test-skip-before-launch
+  const directLaunches = [...code.matchAll(UI_DIRECT_LAUNCH)].filter(
+    (match) => !isDeclaration(code, match.index),
+  );
+  // Intra-file 1-hop helper tracking: a non-test helper func in this file that directly calls `.launch(`.
+  const launchHelpers = new Set();
+  for (const match of directLaunches) {
+    const fn = enclosingFunc(match.index);
+    if (fn && fn.funcName !== "launch" && !fn.funcName.startsWith("test")) {
+      launchHelpers.add(fn.funcName);
+    }
+  }
+  const helperLaunches = [];
+  if (launchHelpers.size > 0) {
+    const helperPattern = new RegExp(
+      `(?<![.\\w])(?:(?:self|Self)\\s*\\.\\s*)?(${[...launchHelpers].map(escapeRegExp).join("|")})\\s*\\(`,
+      "g",
+    );
+    for (const match of code.matchAll(helperPattern)) {
+      if (isDeclaration(code, match.index)) continue;
+      const fn = enclosingFunc(match.index);
+      if (fn && fn.funcName === match[1]) continue;
+      helperLaunches.push(match);
+    }
+  }
+
+  const allLaunches = [...directLaunches, ...helperLaunches].sort((a, b) => a.index - b.index);
+  const launchesByFunc = new Map();
+  const flaggedLoopLaunches = new Set();
+  for (const match of allLaunches) {
+    if (inLoopWithinFunc(match.index)) {
+      flaggedLoopLaunches.add(match.index);
+      report(
+        "ui-test-no-multi-launch",
+        match.index,
+        "do not launch the app inside a loop: launch once per test or split into separate tests",
+      );
+    }
+    const fn = enclosingFunc(match.index);
+    if (fn) {
+      const list = launchesByFunc.get(fn) ?? [];
+      list.push(match.index);
+      launchesByFunc.set(fn, list);
+    }
+  }
+  for (const [fn, offsets] of launchesByFunc.entries()) {
+    if (!fn.funcName.startsWith("test") || offsets.length <= 1) continue;
+    for (const offset of offsets.slice(1)) {
+      if (flaggedLoopLaunches.has(offset)) continue;
+      report(
+        "ui-test-no-multi-launch",
+        offset,
+        `${fn.funcName} launches the app more than once: split into separate tests or allowlist a persistence relaunch test`,
+      );
+    }
+  }
+
+  for (const match of code.matchAll(UI_SKIP_CALL)) {
+    const fn = enclosingFunc(match.index);
+    if (!fn) continue;
+    const launches = launchesByFunc.get(fn);
+    if (launches && launches.length > 0 && launches[0] < match.index) {
+      report(
+        "ui-test-skip-before-launch",
+        match.index,
+        "call XCTSkip / XCTSkipIf / XCTSkipUnless before launching the app so skipped tests do not pay launch cost",
+      );
+    }
+  }
+
+  // 4. ui-test-no-success-screenshot
+  for (const match of code.matchAll(UI_SCREENSHOT_ATTACHMENT)) {
+    report(
+      "ui-test-no-success-screenshot",
+      match.index,
+      "do not attach success-path screenshots in UI tests: capture screenshots only on failure or allowlist visual regression capture",
+    );
+  }
+  for (const match of code.matchAll(UI_KEEP_SCREENSHOT)) {
+    if (isDeclaration(code, match.index)) continue;
+    report(
+      "ui-test-no-success-screenshot",
+      match.index,
+      "do not call keepScreenshot in UI tests: capture screenshots only on failure or allowlist visual regression capture",
+    );
+  }
+
+  // 5. ui-test-bounded-wait
+  for (const match of code.matchAll(UI_TIMEOUT_CALL)) {
+    const open = match.index + match[0].length - 1;
+    const timeout = labelledArgument(code, open, topLevelArguments(code, open), "timeout");
+    if (FULL_LITERAL.test(timeout)) {
+      const value = literalValue(timeout);
+      if (value > UI_TEST_MAX_WAIT_SECONDS) {
+        report(
+          "ui-test-bounded-wait",
+          match.index,
+          `wait timeout ${timeout.replace(/\s+/g, " ")}s exceeds ${UI_TEST_MAX_WAIT_SECONDS}s: keep UI waits bounded`,
+        );
+      }
+    }
+  }
+  for (const match of code.matchAll(UI_WAIT_CONSTANT)) {
+    const name = match[1];
+    const typeName = match[2] ?? "";
+    const literal = match.groups.literal;
+    const value = literalValue(literal);
+    if (value <= UI_TEST_MAX_WAIT_SECONDS) continue;
+    const owner = enclosingType(match.index)?.typeName ?? "";
+    const isWaitConstant =
+      (/(?:^|\.)TimeInterval$/.test(typeName) && /(?:limit|timeout|wait|deadline)/i.test(name)) ||
+      /(?:timeout|wait(?:limit|seconds|duration|time))/i.test(name) ||
+      (!/(?:Tests|Suite)$/.test(owner) &&
+        /(?:wait|timeout)/i.test(owner) &&
+        /^(?:limit|timeout|wait\w*|max(?:Wait|Timeout|Seconds)\w*|seconds)$/i.test(name));
+    if (isWaitConstant) {
+      report(
+        "ui-test-bounded-wait",
+        match.indices.groups.literal[0],
+        `UI wait limit ${name} = ${literal.replace(/\s+/g, " ")}s exceeds ${UI_TEST_MAX_WAIT_SECONDS}s: keep UI waits bounded`,
+      );
+    }
+  }
+  for (const match of code.matchAll(UI_LOOP_WAIT_CALL)) {
+    if (isDeclaration(code, match.index)) continue;
+    if (inLoopWithinFunc(match.index)) {
+      report(
+        "ui-test-bounded-wait",
+        match.index,
+        "do not call appears()/disappears()/waitForExistence() inside a loop: repeated waits multiply timeout stalls",
+      );
+    }
+  }
+
+  // 6. ui-test-no-animates-true
+  for (const match of code.matchAll(UI_ANIMATES_TRUE)) {
+    report(
+      "ui-test-no-animates-true",
+      match.index,
+      "keep animations disabled in UI tests unless testing motion explicitly with an allow comment",
+    );
+  }
+}
+
 // ---- Opt-outs -------------------------------------------------------------------------------------------------------
 
 /** Reads the apple-lint comments of a file: which rules each line allows, and the comments that say nothing. */
@@ -1683,6 +1934,7 @@ export function checkSource(path, source, options = {}, types) {
  * @property {string} version
  * @property {string} [sha256]
  * @property {string[]} roots
+ * @property {string[]} uiTestRoots
  * @property {string[]} viewDirs
  * @property {string[]} widgetAllowlist
  * @property {{ path: string, reason: string }[]} exclude
@@ -1704,6 +1956,7 @@ export function checkSource(path, source, options = {}, types) {
 const DEFAULTS = {
   version: VERSION,
   roots: [],
+  uiTestRoots: [],
   viewDirs: [],
   widgetAllowlist: [],
   exclude: [],
@@ -1747,6 +2000,7 @@ export function parseConfig(raw) {
   if (!strings(config.roots) || config.roots.length === 0)
     problems.push('"roots" must list the source folders to check');
   for (const key of [
+    "uiTestRoots",
     "viewDirs",
     "widgetAllowlist",
     "keyboardDismissHelperFiles",
@@ -1840,17 +2094,28 @@ function swiftFiles(dir) {
  * @returns {{ files: number, errors: (Finding & { path: string })[], warnings: (Finding & { path: string })[] }}
  */
 export function checkRepo(root, config) {
-  const missing = config.roots.filter((dir) => !existsSync(join(root, dir)));
+  const missing = [...config.roots, ...config.uiTestRoots].filter(
+    (dir) => !existsSync(join(root, dir)),
+  );
   if (missing.length > 0)
     throw new ConfigError(`${CONFIG_FILE}: roots that do not exist: ${missing.join(", ")}`);
-  const files = config.roots
+  const seen = new Set();
+  const files = [...config.roots, ...config.uiTestRoots]
     .flatMap((dir) => swiftFiles(join(root, dir)))
     .map((file) => ({
       path: relative(root, file).replaceAll("\\", "/"),
       source: readFileSync(file, "utf8"),
     }))
-    .filter(({ path }) => !config.exclude.some((entry) => matchesGlob(path, entry.path)));
-  const types = collectTypes(files.map(({ source }) => blankCommentsAndStrings(source)));
+    .filter(({ path }) => {
+      if (seen.has(path)) return false;
+      seen.add(path);
+      return !config.exclude.some((entry) => matchesGlob(path, entry.path));
+    });
+  const types = collectTypes(
+    files
+      .filter(({ path }) => !isUITestPath(path, config))
+      .map(({ source }) => blankCommentsAndStrings(source)),
+  );
   const errors = [];
   const warnings = [];
   const settings = settingsFiles(root)
