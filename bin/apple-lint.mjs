@@ -11,12 +11,13 @@ import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } fr
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+const MIN_REASON = 5;
+const UI_TEST_MAX_WAIT_SECONDS = 20;
 
 /** Set to the release tag when the pack is published. */
-export const VERSION = "v1.4.0";
+export const VERSION = "v1.5.0";
 export const CONFIG_FILE = ".apple-lint.json";
 export const BASELINE_FILE = "apple-lint-baseline.json";
-const MIN_REASON = 5;
 
 /** Every rule and what it protects. */
 export const RULES = {
@@ -1627,7 +1628,6 @@ function findLiteralIntervals(blanked, config, path, report) {
 // ---- UI tests -------------------------------------------------------------------------------------------------------
 
 const UI_TEST_PATH = /(?:^|\/)\w*(?:UITests|E2ETests)\//;
-const UI_TEST_MAX_WAIT_SECONDS = 20;
 const UI_LOOP_HEADER = /^(?:(?:\w+\s*:\s*)?(?:for|while|repeat))(?:\s|$)/;
 const UI_FIXED_SLEEP =
   /\b(?:Thread|Task)\s*\.\s*sleep\s*\(|\bRunLoop\s*\.\s*(?:current|main)\s*\.\s*run\s*\(|(?<![.\w]|\bfunc\s)(?:(?:Darwin|Glibc)\.)?(?:usleep|nanosleep|sleep)\s*\(/g;
